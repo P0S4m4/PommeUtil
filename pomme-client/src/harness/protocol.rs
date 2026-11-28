@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use azalea_inventory::ItemStack;
+use pomme_item::ItemStack;
 use serde::{Deserialize, Serialize};
 
 use crate::app::phases::in_game::GameState;
@@ -193,6 +193,9 @@ pub struct Press {
 pub struct Key {
     pub action: Option<String>,
     pub key: Option<String>,
+    /// A `key_down` that is the system's repeat of a key already held.
+    #[serde(default)]
+    pub repeat: bool,
 }
 
 /// Key binding `action` set to `keys` (input ids), or back to its defaults
@@ -248,22 +251,19 @@ pub enum ClickKind {
 }
 
 impl Click {
-    pub fn operation(self) -> azalea_inventory::operations::ClickOperation {
-        use azalea_inventory::operations::{
-            ClickOperation, PickupClick, QuickMoveClick, SwapClick,
-        };
+    pub fn operation(self) -> crate::player::click::ClickOperation {
+        use crate::player::click::{ClickOperation, PickupClick, QuickMoveClick, SwapClick};
         let slot = self.slot;
         match self.op {
             ClickKind::PickupLeft => ClickOperation::Pickup(PickupClick::Left { slot: Some(slot) }),
             ClickKind::PickupRight => {
                 ClickOperation::Pickup(PickupClick::Right { slot: Some(slot) })
             }
-            ClickKind::QuickMove => QuickMoveClick::Left { slot }.into(),
-            ClickKind::Swap { hotbar } => SwapClick {
+            ClickKind::QuickMove => ClickOperation::QuickMove(QuickMoveClick::Left { slot }),
+            ClickKind::Swap { hotbar } => ClickOperation::Swap(SwapClick {
                 source_slot: slot,
                 target_slot: hotbar,
-            }
-            .into(),
+            }),
         }
     }
 }
@@ -374,8 +374,9 @@ pub struct LivingInfo {
     /// Body yaw in degrees.
     pub y_rot: f32,
     pub variant: u32,
-    /// The variant's asset name, for the kinds with a texture pool.
-    pub variant_name: Option<&'static str>,
+    /// The variant's asset name, for the kinds with a texture pool, or a
+    /// painting's (`kebab`).
+    pub variant_name: Option<String>,
     pub baby: bool,
     pub glowing: bool,
     pub crouching: bool,
@@ -384,6 +385,8 @@ pub struct LivingInfo {
     /// Villagers' and zombie villagers' type, profession and level.
     pub villager: Option<VillagerInfo>,
     pub equipment: Vec<(String, StackInfo)>,
+    /// What a non-living entity shows: an item frame's item, a thrown one's.
+    pub item: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -436,7 +439,7 @@ pub fn entities(game: &GameState) -> EntitiesInfo {
                 position: glam::DVec3::from(entity.position).to_array(),
                 y_rot: entity.look_dir.y_rot_deg(),
                 variant: entity.variant,
-                variant_name: order.get(entity.variant as usize).copied(),
+                variant_name: order.get(entity.variant as usize).map(|v| v.to_string()),
                 baby: entity.is_baby,
                 glowing: entity.is_glowing,
                 crouching: entity.is_crouching,
@@ -450,8 +453,29 @@ pub fn entities(game: &GameState) -> EntitiesInfo {
                         Some((format!("{slot:?}").to_lowercase(), StackInfo::of(stack)?))
                     })
                     .collect(),
+                item: None,
             }
         })
+        .chain(
+            game.non_living_store
+                .entities()
+                .map(|(id, entity)| LivingInfo {
+                    id,
+                    kind: bare(&entity.kind.to_string()),
+                    position: glam::DVec3::from(entity.position).to_array(),
+                    y_rot: entity.y_rot,
+                    variant: 0,
+                    variant_name: entity.painting.as_ref().map(|shape| bare(&shape.asset_id)),
+                    baby: false,
+                    glowing: entity.is_glowing(),
+                    crouching: false,
+                    sleeping: false,
+                    custom_name: None,
+                    villager: None,
+                    equipment: Vec::new(),
+                    item: entity.item.as_ref().map(|(name, _)| name.clone()),
+                }),
+        )
         .collect();
     let items = game
         .item_entity_store

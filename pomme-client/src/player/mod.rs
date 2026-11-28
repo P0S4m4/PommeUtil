@@ -1,14 +1,17 @@
+pub mod click;
 pub mod default_skin;
+pub mod entity_interact;
 pub mod interaction;
 pub mod inventory;
 pub mod item_cooldowns;
 pub mod menu_click;
+pub mod skin;
 pub mod tab_list;
 
 use glam::{dvec2, dvec3};
 use inventory::Inventory;
 
-use crate::attribute::AttributeMap;
+use crate::attribute::{AttributeKind, AttributeMap};
 use crate::entity::HURT_DURATION;
 use crate::entity::components::{LookDirection, Position, Velocity};
 use crate::physics::aabb::Aabb;
@@ -36,9 +39,14 @@ pub fn is_survival(game_mode: u8) -> bool {
     game_mode == 0 || game_mode == 2
 }
 
+/// `GameType.CREATIVE`'s id.
+pub const CREATIVE: u8 = 1;
+/// `GameType.SPECTATOR`'s id, the last.
+pub const SPECTATOR: u8 = 3;
+
 /// Matches vanilla GameType.isCreative(): Creative (1).
 pub fn is_creative(game_mode: u8) -> bool {
-    game_mode == 1
+    game_mode == CREATIVE
 }
 
 /// `StringUtil.isValidPlayerName`, which `ExtraCodecs.PLAYER_NAME` enforces
@@ -48,24 +56,61 @@ pub fn valid_player_name(name: &str) -> bool {
 }
 
 /// Spectator (3).
+/// `Permissions.COMMANDS_GAMEMASTER`'s level.
+const GAMEMASTER_PERMISSION_LEVEL: u8 = 2;
+
 pub fn is_spectator(game_mode: u8) -> bool {
-    game_mode == 3
+    game_mode == SPECTATOR
 }
 
 pub(crate) fn is_water_block(
-    state: azalea_block::BlockState,
+    state: pomme_block::BlockState,
     block_state_table: BlockStateTable,
 ) -> bool {
     block_state_table.block_state_data(state).fluid().kind == FluidKind::Water
 }
 
-#[inline]
-fn vanilla_vec3_normalize(v: glam::DVec3) -> glam::DVec3 {
-    let length = v.length();
-    if length < f64::from(1.0e-5_f32) {
-        glam::DVec3::ZERO
+/// Vanilla `EntityFluidInteraction.update`'s eye test for water: `eye` is in
+/// its block's water, below `FluidState.getHeightForCamera`, which a source
+/// under a sturdy face fills.
+// TODO: the local player's `eyes_in_water` still reads `getHeight`.
+pub(crate) fn eye_in_water(
+    chunks: &crate::world::chunk::ChunkStore,
+    block_state_table: BlockStateTable,
+    eye: glam::DVec3,
+) -> bool {
+    let block = eye.floor().as_ivec3();
+    let fluid = block_state_table
+        .block_state_data(chunks.get_block_state(block.x, block.y, block.z))
+        .fluid();
+    if fluid.kind != FluidKind::Water {
+        return false;
+    }
+    let above =
+        block_state_table.block_state_data(chunks.get_block_state(block.x, block.y + 1, block.z));
+    let source = fluid.amount == 8 && !fluid.falling;
+    let height = if source && above.is_full_face_sturdy(Direction::Down) == Some(true) {
+        1.0
     } else {
-        v / length
+        water_height(chunks, block_state_table, block.x, block.y, block.z, fluid)
+    };
+    eye.y <= f64::from(block.y) + height
+}
+
+/// Vanilla `FluidState.getHeight` for water: `amount / 9` of a block (in
+/// float math), or the whole block under more water.
+fn water_height(
+    chunks: &crate::world::chunk::ChunkStore,
+    block_state_table: BlockStateTable,
+    x: i32,
+    y: i32,
+    z: i32,
+    fluid: Fluid,
+) -> f64 {
+    if is_water_block(chunks.get_block_state(x, y + 1, z), block_state_table) {
+        1.0
+    } else {
+        f64::from(fluid.height())
     }
 }
 
@@ -77,8 +122,6 @@ pub(crate) fn water_contact(
     block_state_table: BlockStateTable,
     bounds: &crate::physics::aabb::Aabb,
 ) -> WaterContact {
-    // A block's fluid column is `amount / 9` of a block, or a full block when
-    // more water sits directly above.
     const MARGIN: f64 = 0.001;
     let feet_y = bounds.min.y;
     let x0 = (bounds.min.x + MARGIN).floor() as i32;
@@ -98,14 +141,8 @@ pub(crate) fn water_contact(
                 if f.kind != FluidKind::Water {
                     continue;
                 }
-                let block_height =
-                    if is_water_block(chunks.get_block_state(bx, by + 1, bz), block_state_table) {
-                        1.0
-                    } else {
-                        // f32 to match vanilla's float math.
-                        f64::from(f.amount as f32 / 9.0)
-                    };
-                let fluid_top = f64::from(by) + block_height;
+                let fluid_top =
+                    f64::from(by) + water_height(chunks, block_state_table, bx, by, bz, f);
                 if fluid_top < feet_y + MARGIN {
                     continue;
                 }
@@ -142,14 +179,14 @@ impl WaterContact {
         let mut impulse = if average {
             self.current * (1.0 / f64::from(self.count))
         } else {
-            vanilla_vec3_normalize(self.current)
+            crate::util::java_normalize(self.current)
         };
         impulse *= 0.014;
         if velocity.x.abs() < 0.003
             && velocity.z.abs() < 0.003
             && impulse.length() < 0.004_500_000_000_000_000_5
         {
-            impulse = vanilla_vec3_normalize(impulse) * 0.004_500_000_000_000_000_5;
+            impulse = crate::util::java_normalize(impulse) * 0.004_500_000_000_000_000_5;
         }
         impulse
     }
@@ -228,12 +265,12 @@ fn water_flow_at(
                     && block_state_data.is_full_face_sturdy(direction) == Some(true)
             };
             if solid_face(y) || solid_face(y + 1) {
-                flow = vanilla_vec3_normalize(flow) + dvec3(0.0, -6.0, 0.0);
+                flow = crate::util::java_normalize(flow) + dvec3(0.0, -6.0, 0.0);
                 break;
             }
         }
     }
-    vanilla_vec3_normalize(flow)
+    crate::util::java_normalize(flow)
 }
 
 pub struct LocalPlayer {
@@ -275,6 +312,15 @@ pub struct LocalPlayer {
     pub jump_trigger_time: u32,
     pub no_jump_delay: u32,
     pub was_jump_pressed: bool,
+    /// Vanilla `autoJumpEnabled`: the Auto-Jump option as of the last
+    /// position sent, and on until the first.
+    pub auto_jump_enabled: bool,
+    /// Vanilla `autoJumpTime`: ticks left of the jump an obstacle started.
+    pub auto_jump_time: u32,
+    /// The last tick jumped for `auto_jump_time` (`ClientInput.makeJump`).
+    pub auto_jumping: bool,
+    /// The Sprint Window option, read as a double tap starts.
+    pub sprint_window: u32,
     /// Vanilla `jumpRidingTicks`: ride-jump charge ticks; negative counts up
     /// through the post-jump refractory window.
     pub jump_riding_ticks: i32,
@@ -334,6 +380,9 @@ pub struct LocalPlayer {
     /// Vanilla Player.sleepCounter: drives the sleep overlay fade.
     pub sleep_counter: u32,
     pub game_mode: u8,
+    /// Vanilla `permissions()` as its level, 0 to 4, which the server sends
+    /// to each new `LocalPlayer`.
+    pub permission_level: u8,
     pub score: i32,
     pub entity_id: i32,
     pub experience_level: i32,
@@ -367,6 +416,33 @@ impl DropThrottle {
 }
 
 impl LocalPlayer {
+    /// Vanilla `LivingEntity.setSprinting`: the flag, and the sprint speed
+    /// modifier taken off and put back on with it. A server's attribute
+    /// update replaces the modifiers, so the two can disagree until the next
+    /// call, as in vanilla.
+    pub fn set_sprinting(&mut self, sprinting: bool) {
+        // `SPEED_MODIFIER_SPRINTING`: 0.3f, widened into the attribute's double.
+        const AMOUNT: f64 = 0.3_f32 as f64;
+        self.sprinting = sprinting;
+        self.attributes.set_modifier(
+            AttributeKind::MovementSpeed,
+            "minecraft:sprinting",
+            sprinting.then_some(AMOUNT),
+        );
+    }
+
+    /// An attribute's value; the player's supplier has every one read here.
+    /// `Player.canUseGameMasterBlocks`.
+    pub fn can_use_game_master_blocks(&self) -> bool {
+        is_creative(self.game_mode) && self.permission_level >= GAMEMASTER_PERMISSION_LEVEL
+    }
+
+    pub fn attribute(&self, attribute: AttributeKind) -> f64 {
+        self.attributes
+            .value(attribute)
+            .expect("the player's supplier has the attribute")
+    }
+
     pub fn new() -> Self {
         Self {
             position: Position::default(),
@@ -401,6 +477,10 @@ impl LocalPlayer {
             jump_trigger_time: 0,
             no_jump_delay: 0,
             was_jump_pressed: false,
+            auto_jump_enabled: true,
+            auto_jump_time: 0,
+            auto_jumping: false,
+            sprint_window: u32::from(crate::app::input::ControlOptions::default().sprint_window),
             jump_riding_ticks: 0,
             jump_riding_scale: 0.0,
             abilities_dirty: false,
@@ -436,6 +516,7 @@ impl LocalPlayer {
             sleeping_pos: None,
             sleep_counter: 0,
             game_mode: 0,
+            permission_level: 0,
             score: 0,
             entity_id: -1,
             experience_level: 0,
@@ -483,6 +564,10 @@ impl LocalPlayer {
         self.jump_trigger_time = 0;
         self.no_jump_delay = 0;
         self.was_jump_pressed = false;
+        self.auto_jump_enabled = true;
+        self.auto_jump_time = 0;
+        self.auto_jumping = false;
+        self.permission_level = 0;
         self.jump_riding_ticks = 0;
         self.jump_riding_scale = 0.0;
         // Vanilla's new `LocalPlayer` starts with `yBodyRot` 0.
@@ -870,6 +955,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn game_master_blocks_need_creative_and_permission_level_two() {
+        let mut player = LocalPlayer::new();
+        player.game_mode = 1;
+        player.permission_level = 1;
+        assert!(!player.can_use_game_master_blocks());
+        player.permission_level = 2;
+        assert!(player.can_use_game_master_blocks());
+        player.game_mode = 0;
+        assert!(!player.can_use_game_master_blocks());
+    }
+
+    #[test]
     fn local_player_is_removed_at_vanilla_death_tick() {
         let mut player = LocalPlayer::new();
         player.death_time = 18;
@@ -906,7 +1003,7 @@ mod tests {
         player.experience_progress = 0.75;
         player.inventory.set_slot(
             crate::player::inventory::HOTBAR_START,
-            azalea_inventory::ItemStack::Present(azalea_inventory::ItemStackData::new(
+            pomme_item::ItemStack::Present(pomme_item::ItemStackData::new(
                 pomme_registry::builtin::ItemKind::Stone,
                 4,
             )),
@@ -946,7 +1043,7 @@ mod tests {
             player
                 .inventory
                 .slot(crate::player::inventory::HOTBAR_START),
-            azalea_inventory::ItemStack::Empty
+            pomme_item::ItemStack::Empty
         ));
         assert_eq!(player.food, 20);
         assert_eq!(player.saturation, 5.0);
@@ -989,7 +1086,7 @@ mod tests {
         player.experience_progress = 0.75;
         player.inventory.set_slot(
             crate::player::inventory::HOTBAR_START,
-            azalea_inventory::ItemStack::Present(azalea_inventory::ItemStackData::new(
+            pomme_item::ItemStack::Present(pomme_item::ItemStackData::new(
                 pomme_registry::builtin::ItemKind::Stone,
                 4,
             )),
@@ -1020,7 +1117,7 @@ mod tests {
             player
                 .inventory
                 .slot(crate::player::inventory::HOTBAR_START),
-            azalea_inventory::ItemStack::Empty
+            pomme_item::ItemStack::Empty
         ));
         assert!(!player.flying);
         assert!(!player.in_water);
@@ -1236,6 +1333,26 @@ mod tests {
             BlockStateTable::native().block_state_data(source).fluid(),
         );
         assert_eq!(flow, glam::DVec3::X);
+    }
+
+    /// The eye counts up to `getHeightForCamera`: the water's height, or the
+    /// whole block for a source under a sturdy face.
+    #[test]
+    fn eyes_are_in_water_below_its_camera_height() {
+        let chunks = crate::world::chunk::ChunkStore::with_origin_chunk();
+        let table = BlockStateTable::native();
+        let flowing = table.find_state("water", &[("level", "4")]);
+        chunks.set_block_state(8, 64, 8, flowing, table);
+        // Level 4 is 4/9 of a block.
+        assert!(eye_in_water(&chunks, table, glam::dvec3(8.5, 64.4, 8.5)));
+        assert!(!eye_in_water(&chunks, table, glam::dvec3(8.5, 64.5, 8.5)));
+
+        let source = table.find_state("water", &[("level", "0")]);
+        let stone = table.find_state("stone", &[]);
+        chunks.set_block_state(9, 64, 8, source, table);
+        assert!(!eye_in_water(&chunks, table, glam::dvec3(9.5, 64.95, 8.5)));
+        chunks.set_block_state(9, 65, 8, stone, table);
+        assert!(eye_in_water(&chunks, table, glam::dvec3(9.5, 64.95, 8.5)));
     }
 
     #[test]

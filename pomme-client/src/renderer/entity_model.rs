@@ -7,29 +7,39 @@ use crate::renderer::rhi;
 use crate::util::clamped_lerp;
 
 mod armadillo;
+mod armor_stand;
 mod axolotl;
 mod bee;
 mod copper_golem_anim;
 mod dolphin;
+mod ender_dragon;
 mod fox;
+mod ghast;
 mod goat;
 mod llama;
 mod panda;
 mod parrot;
 mod polar_bear;
+mod projectile;
 mod sniffer_anim;
 mod turtle;
+mod wither;
 pub use armadillo::*;
+pub use armor_stand::*;
 pub use axolotl::*;
 pub use bee::*;
 pub use dolphin::*;
+pub use ender_dragon::*;
 pub use fox::*;
+pub use ghast::*;
 pub use goat::*;
 pub use llama::*;
 pub use panda::*;
 pub use parrot::*;
 pub use polar_bear::*;
+pub use projectile::*;
 pub use turtle::*;
+pub use wither::*;
 
 /// An entity or block-entity model vertex: its position, UV and face normal.
 #[repr(C)]
@@ -317,13 +327,23 @@ impl BakedEntityModel {
 }
 
 pub fn bake_model(parts: Vec<EntityPart>, tex_w: u32, tex_h: u32) -> BakedEntityModel {
+    bake_parts(parts, tex_w, tex_h, true)
+}
+
+/// [`bake_model`] in [`ModelConvention::BlockYUp`], for the models a
+/// renderer submits without `LivingEntityRenderer`'s flip.
+pub(crate) fn bake_model_y_up(parts: Vec<EntityPart>, tex_w: u32, tex_h: u32) -> BakedEntityModel {
+    bake_parts(parts, tex_w, tex_h, false).with_convention(ModelConvention::BlockYUp)
+}
+
+fn bake_parts(parts: Vec<EntityPart>, tex_w: u32, tex_h: u32, y_down: bool) -> BakedEntityModel {
     let mut vertices = Vec::new();
     let mut part_ranges = Vec::new();
 
     for part in &parts {
         let start = vertices.len() as u32;
         for cube in &part.cubes {
-            generate_cube_vertices(cube, tex_w, tex_h, FACE_ALL, true, &mut vertices);
+            generate_cube_vertices(cube, tex_w, tex_h, FACE_ALL, y_down, &mut vertices);
         }
         let count = vertices.len() as u32 - start;
         part_ranges.push((start, count));
@@ -6537,33 +6557,6 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
     ]
-}
-
-/// Like [`generate_cube_vertices`] but with explicit per-face UV rects (face
-/// order -Z, +Z, minY, maxY, -X, +X) instead of the entity box-unwrap, for
-/// block models whose texture layout isn't a box-unwrap (e.g. signs). Rects
-/// apply in plain corner order on every slot — unlike the box unwrap, slot 3
-/// (maxY) gets no V reversal, so an asymmetric down face needs a
-/// pre-reversed rect.
-pub(crate) fn generate_cube_vertices_faces(
-    cube: &ModelCube,
-    face_uvs: &[[f32; 4]; 6],
-    tex_w: u32,
-    tex_h: u32,
-    vertices: &mut Vec<EntityVertex>,
-) {
-    let tw = tex_w as f32;
-    let th = tex_h as f32;
-    let positions = cube_face_positions(cube, true);
-    for (slot, (pos, uv)) in positions.iter().zip(face_uvs).enumerate() {
-        push_face(
-            pos,
-            [uv[0] / tw, uv[1] / th, uv[2] / tw, uv[3] / th],
-            false,
-            cube_face_normal(slot, true, cube.mirror),
-            vertices,
-        );
-    }
 }
 
 #[cfg(test)]

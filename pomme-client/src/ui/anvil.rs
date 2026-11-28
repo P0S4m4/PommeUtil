@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use azalea_inventory::ItemStack;
+use pomme_item::ItemStack;
 
 use super::common::{FONT_SIZE, WHITE, push_field_text};
 use super::container::{
@@ -80,7 +80,7 @@ pub fn update_rename(
 
     let mut name = state.field.value().to_string();
     if data
-        .get_component::<azalea_inventory::components::CustomName>()
+        .component::<pomme_item::components::CustomName>()
         .is_none()
         && name == super::common::item_display_name(data)
     {

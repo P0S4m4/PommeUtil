@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use azalea_block::BlockState;
 use glam::{DVec3, dvec3};
+use pomme_block::BlockState;
 
 use crate::physics::aabb::Aabb;
 use crate::physics::block_shape::{self, CollisionContext, LocalBox};
@@ -279,8 +279,7 @@ pub enum ServerParticleKind {
 
 impl ServerParticleKind {
     /// Maps a particle registry id (`ParticleTypes` registration order in the
-    /// 26.2 reference; ids shift between versions). Pomme owns this mapping
-    /// because azalea's particle wire enum is out of sync with the registry.
+    /// 26.3 reference; ids shift between versions).
     pub fn from_id(id: u32) -> Option<Self> {
         match id {
             27 => Some(Self::EndRod),

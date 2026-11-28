@@ -67,11 +67,43 @@ impl Translation {
         &self,
         id: u32,
         payload: &[u8],
-        _state: &mut SessionState,
+        state: &mut SessionState,
     ) -> Option<Vec<u8>> {
         let ids = self.game_ids.as_ref()?;
+        let entity = var_u32(&mut Cursor::new(payload))?;
+        let lift = state.index_lifts.get(&entity).copied();
 
-        translate_entity_data(id, payload, ids, self.to_native)
+        translate_entity_data(id, payload, ids, self.to_native, lift)
+    }
+
+    /// Notes a wire `add_entity` whose kind syncs a field this wire lacks:
+    /// 1.21.6 gave hanging entities a `direction` at 8, 1.21.2 arrows an
+    /// `in_ground` at 10, each moving what followed up one. A spawn of any
+    /// other kind clears what its id held.
+    fn record_index_lift(&self, ids: &GameIds, payload: &[u8], state: &mut SessionState) {
+        use pomme_registry::builtin::EntityKind;
+
+        use crate::entity::non_living::{is_arrow, is_item_frame};
+
+        let mut cur = Cursor::new(payload);
+        let Some(entity) = var_u32(&mut cur) else {
+            return;
+        };
+        state.index_lifts.remove(&entity);
+        let kind = advance(&mut cur, 16)
+            .and_then(|()| var_u32(&mut cur))
+            .and_then(|wire| self.remap_to_native(ClientRegistry::EntityType, wire))
+            .and_then(<EntityKind as pomme_registry::Registry>::from_u32);
+        let inserted_at = match kind {
+            Some(kind) if is_item_frame(kind) || kind == EntityKind::Painting => {
+                ids.v770.is_some().then_some(8)
+            }
+            Some(kind) if is_arrow(kind) => ids.v767.is_some().then_some(10),
+            _ => None,
+        };
+        if let Some(at) = inserted_at {
+            state.index_lifts.insert(entity, at);
+        }
     }
 
     /// Rewrites the chunk 774 payload into the native layout.
@@ -189,8 +221,8 @@ impl Translation {
         translate_explode(id, payload, ids, self.to_native)
     }
 
-    /// Rewrites the explode 777 payload into the native layout.
-    pub(super) fn rewrite_explode_777(
+    /// Remaps the ids in a 26.2 `explode`.
+    pub(super) fn rewrite_explode_776(
         &self,
         id: u32,
         payload: &[u8],
@@ -198,19 +230,7 @@ impl Translation {
     ) -> Option<Vec<u8>> {
         let ids = self.game_ids.as_ref()?;
 
-        translate_explode_777(id, payload, ids, self.to_native)
-    }
-
-    /// Rewrites the particles 777 payload into the native layout.
-    pub(super) fn rewrite_particles_777(
-        &self,
-        id: u32,
-        payload: &[u8],
-        _state: &mut SessionState,
-    ) -> Option<Vec<u8>> {
-        let ids = self.game_ids.as_ref()?;
-
-        translate_level_particles_777(id, payload, ids.wire_registries, self.to_native)
+        translate_explode_ids(id, payload, ids, self.to_native)
     }
 
     /// Rewrites the advancements payload into the native layout.
@@ -226,7 +246,7 @@ impl Translation {
             id,
             payload,
             ids.advancements,
-            ids.items.as_ref(),
+            self.item_grammar()?,
             self.to_native,
         )
     }
@@ -241,42 +261,6 @@ impl Translation {
         let ids = self.game_ids.as_ref()?;
 
         translate_commands(id, payload, ids.wire_registries, self.to_native)
-    }
-
-    /// Rewrites the recipe add 777 payload into the native layout.
-    pub(super) fn rewrite_recipe_add_777(
-        &self,
-        id: u32,
-        payload: &[u8],
-        _state: &mut SessionState,
-    ) -> Option<Vec<u8>> {
-        let ids = self.game_ids.as_ref()?;
-
-        translate_recipe_book_add_777(id, payload, ids.wire_registries, self.to_native)
-    }
-
-    /// Rewrites the ghost recipe 777 payload into the native layout.
-    pub(super) fn rewrite_ghost_recipe_777(
-        &self,
-        id: u32,
-        payload: &[u8],
-        _state: &mut SessionState,
-    ) -> Option<Vec<u8>> {
-        let ids = self.game_ids.as_ref()?;
-
-        translate_place_ghost_recipe_777(id, payload, ids.wire_registries, self.to_native)
-    }
-
-    /// Rewrites the recipes 777 payload into the native layout.
-    pub(super) fn rewrite_recipes_777(
-        &self,
-        id: u32,
-        payload: &[u8],
-        _state: &mut SessionState,
-    ) -> Option<Vec<u8>> {
-        let ids = self.game_ids.as_ref()?;
-
-        translate_update_recipes_777(id, payload, ids.wire_registries, self.to_native)
     }
 
     /// Rewrites the teleport 767 payload into the native layout.
@@ -340,7 +324,8 @@ impl Translation {
         raw
     }
 
-    /// Whether configuration frames need translation (767 and older).
+    /// Whether configuration frames need translation: every version with a
+    /// configuration phase, since 26.3 inserted `post_effects` among its ids.
     pub fn translates_config(&self) -> bool {
         self.config_ids.is_some()
     }
@@ -391,6 +376,8 @@ impl Translation {
         raw: Box<[u8]>,
         state: &mut SessionState,
     ) -> Vec<Box<[u8]>> {
+        // The client drops every entity on entering configuration.
+        state.index_lifts.clear();
         let Some(ids) = self.config_ids.as_ref().filter(|ids| !ids.inbound_identity) else {
             return vec![raw];
         };
@@ -450,10 +437,12 @@ impl Translation {
             let frame = translate_add_player_763(v, &raw[id_end..])?;
             return self.translate_game_frame_with_state(frame.into_boxed_slice(), state);
         }
-        if let Some(v) = self.game_ids.as_ref().and_then(|g| g.v777.as_ref())
-            && wire_id == v.swing_animation_old_id
+        // So does add_experience_orb before 1.21.5.
+        if let Some(v) = self.game_ids.as_ref().and_then(|g| g.v769.as_ref())
+            && wire_id == v.add_experience_orb_old_id
         {
-            return translate_swing_animation_777(v.animate_id, &raw[id_end..]);
+            let frame = translate_add_experience_orb(v, &raw[id_end..])?;
+            return self.translate_game_frame_with_state(frame.into_boxed_slice(), state);
         }
         let id = match &self.game_ids {
             Some(ids) => {
@@ -466,11 +455,6 @@ impl Translation {
             None => wire_id,
         };
 
-        let v777 = self.game_ids.as_ref().and_then(|g| g.v777.as_ref());
-        if v777.is_some_and(|v| id == v.login_id) {
-            // A new session; an accept held over from the last one is stale.
-            state.pending_accept = None;
-        }
         let v767 = self.game_ids.as_ref().and_then(|g| g.v767.as_ref());
         let v765 = self.game_ids.as_ref().and_then(|g| g.v765.as_ref());
         if v767.is_some_and(|v| v.drops.contains(&id)) {
@@ -504,7 +488,22 @@ impl Translation {
             None => None,
         };
         let payload: &[u8] = converted.as_deref().unwrap_or(&raw[id_end..]);
+        if let Some(ids) = self.game_ids.as_ref()
+            && let Some(v772) = ids.v772.as_ref()
+        {
+            if id == v772.add_entity_id {
+                self.record_index_lift(ids, payload, state);
+            } else if id == v772.remove_entities_id {
+                forget_index_lifts(payload, state);
+            } else if ids.v776.as_ref().is_some_and(|v| id == v.login_id) {
+                // A new level holds none of the old entities.
+                state.index_lifts.clear();
+            }
+        }
         let Some(rewrite) = self.rewrites.get(id as usize).copied().flatten() else {
+            if let Some(upgraded) = self.upgrade(id, payload) {
+                return upgraded;
+            }
             if id == wire_id && converted.is_none() {
                 return Some(raw);
             }
@@ -515,15 +514,60 @@ impl Translation {
         };
         let rewritten = rewrite.apply(self, id, payload, state);
         match rewritten {
-            Some(out) => Some(out.into_boxed_slice()),
-            None if v777.is_some_and(|v| id == v.level_particles_id) => {
-                tracing::debug!("Dropping level_particles with an unsizable payload");
-                None
+            Some(out) => {
+                // A rewrite can move the packet to another id.
+                let mut at = 0;
+                let id = wire::read_varint(&out, &mut at)?;
+                self.upgrade(id, &out[at..])
+                    .unwrap_or_else(|| Some(out.into_boxed_slice()))
             }
             None => {
                 tracing::warn!("Dropping unparsable game packet {id}");
                 None
             }
         }
+    }
+
+    /// The last pass, on native packet `id` once the version's own rewrite
+    /// has run: a packet carrying item stacks goes through the wire
+    /// version's item grammar, and one 26.3 laid out anew is lifted from
+    /// 26.2's layout. `None` when neither applies, `Some(None)` when the
+    /// payload doesn't parse.
+    fn upgrade(&self, id: u32, payload: &[u8]) -> Option<Option<Box<[u8]>>> {
+        let ids = self.game_ids.as_ref()?;
+        if let Some(rewrite) = ids.items.as_ref().and_then(|items| items.rewrite(id)) {
+            let translated = rewrite(id, payload, self.item_grammar()?);
+            if translated.is_none() {
+                tracing::warn!("Dropping game packet {id} with an unparsable item stack");
+            }
+            return Some(translated.map(Vec::into_boxed_slice));
+        }
+        let v776 = ids.v776.as_ref()?;
+        if id == v776.level_particles_id {
+            let upgraded = upgrade_level_particles(id, payload, ids, self.to_native);
+            if upgraded.is_none() {
+                tracing::debug!("Dropping level_particles with an untranslatable particle");
+            }
+            return Some(upgraded.map(Vec::into_boxed_slice));
+        }
+        let upgraded = v776.upgrade(id, payload)?;
+        if upgraded.is_none() {
+            tracing::warn!("Dropping game packet {id} with an unparsable 26.2 layout");
+        }
+        Some(upgraded.map(Vec::into_boxed_slice))
+    }
+}
+
+/// Drops the `index_lifts` of the entities a wire `remove_entities` names.
+fn forget_index_lifts(payload: &[u8], state: &mut SessionState) {
+    let mut cur = Cursor::new(payload);
+    let Some(count) = var_u32(&mut cur) else {
+        return;
+    };
+    for _ in 0..count {
+        let Some(entity) = var_u32(&mut cur) else {
+            return;
+        };
+        state.index_lifts.remove(&entity);
     }
 }

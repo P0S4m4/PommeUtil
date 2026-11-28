@@ -1,5 +1,6 @@
 mod copper_golem;
 pub mod core;
+mod ender_dragon;
 pub mod input;
 mod install;
 pub mod level_load;
@@ -33,6 +34,7 @@ use crate::dirs::DataDirs;
 use crate::net::connection::{ConnectArgs, ConnectionHandle, Transport, spawn_connection};
 use crate::renderer::{self, Renderer};
 use crate::singleplayer::World;
+use crate::ui::menu::Disconnection;
 use crate::user::UserData;
 
 #[derive(Error, Debug)]
@@ -227,6 +229,9 @@ fn start_connecting(
         (None, Transport::Memory { .. }) => None,
     };
     let connection = spawn_connection(&core.tokio_rt, connect_args);
+    // An options save from before the session is no reason to tell this
+    // server: the configuration phase sends the options as they stand.
+    core.menu.take_options_saved();
     let game = GameState::new(
         &*gfx.renderer,
         core.resources(),
@@ -828,6 +833,9 @@ impl ApplicationHandler for App {
                     }
                     if let install::Step::Done(window) = step {
                         self.install = None;
+                        // TODO: an update check that installed nothing still
+                        // rebuilds everything here, so a published build
+                        // loads its resources and audio twice a launch.
                         self.core.reload_installed_assets();
                         self.installed_window = Some(window);
                         // In the background there's no surface to build the
@@ -1023,6 +1031,7 @@ impl ApplicationHandler for App {
                                         self.core.input.on_menu_key_event(&event);
                                     }
                                 } else if game.server_dialog.is_some()
+                                    || game.pack_prompt.is_some()
                                     || (game.chat.has_pending_modal_prompt()
                                         && !game.chat.is_open())
                                 {
@@ -1376,7 +1385,14 @@ impl ApplicationHandler for App {
                                 disconnect(core, gfx, panorama, connection, world, false)
                             }
                             ConnectingUpdateResult::Disconnected { reason } => {
-                                core.menu.show_disconnect(reason, &core.input.key_bindings);
+                                let singleplayer = world.is_some();
+                                let disconnection = if connect_phase.logged_in() {
+                                    Disconnection::lost(reason, singleplayer)
+                                } else {
+                                    Disconnection::connect_failed(reason, singleplayer)
+                                };
+                                core.menu
+                                    .show_disconnect(disconnection, &core.input.key_bindings);
 
                                 leave_world(
                                     core,
@@ -1437,7 +1453,10 @@ impl ApplicationHandler for App {
                                 matches!(result, GameUpdateResult::ExitToTitle),
                             ),
                             GameUpdateResult::Disconnected { reason } => {
-                                core.menu.show_disconnect(reason, &core.input.key_bindings);
+                                core.menu.show_disconnect(
+                                    Disconnection::lost(reason, world.is_some()),
+                                    &core.input.key_bindings,
+                                );
 
                                 leave_world(
                                     core,

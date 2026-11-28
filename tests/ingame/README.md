@@ -1,6 +1,6 @@
 # In-game tests
 
-Scripted tests that run a real client against a local vanilla server (26.2,
+Scripted tests that run a real client against a local vanilla server (26.3,
 the native version, unless you pick others), for
 behaviour unit tests can't reach: items arriving with their components,
 inventory clicks, entity data, advancements, and what ends up on screen.
@@ -53,7 +53,7 @@ options.
 
 Each script writes `report.json`, its screenshots and the client's output
 (`client.log`) to `target/ingame/<version>/<script>/`, e.g.
-`target/ingame/26.2/entities/data/`. The run fails if any script does.
+`target/ingame/26.3/entities/data/`. The run fails if any script does.
 
 A script whose commands don't exist on older servers (item component syntax
 like `stone[custom_name=...]` is 1.20.5+) declares the versions it's valid on,
@@ -67,6 +67,20 @@ min_version = "1.20.5"
 `max_version` works the same way. Scripts outside the range print `SKIP` for
 that version. Gate only for what the server can't do; a script failing because
 of a client bug stays a failure.
+
+A script about a Pomme extension, which vanilla has no screen or option for,
+sets `pomme_only = true` the same way. The vanilla harness prints `SKIP` for
+it instead of failing.
+
+A script that needs a server resource pack names one of `fixtures/resourcepacks`
+in `server_resource_pack = "<name>"`. The runner zips and serves that pack over
+HTTP and runs the script on a server of its own that requires it. The table
+form, `server_resource_pack = { name = "<name>", required = false }`, makes the
+pack optional, and `{ url = "<url>" }` pushes that URL as is instead. The pack's
+prompt comes up while the client is still connecting, so such a script sets
+`starts_connecting = true`: its steps then start on the connect screen, and the
+first one that needs the world waits for the join to finish. `expect = {
+button = "Proceed" }` waits for a button to be drawn, in a world or not.
 
 ## Wire fixtures
 
@@ -135,7 +149,8 @@ mouse_down = "left"                           # or mouse_up; left, right, middle
 hover = { slot = 36 }                         # creative item tab: hotbar slot
                                               # 36-44, or { catalog = 0 };
                                               # any tab: { tab = "inventory" };
-                                              # inventory tab: { trash = true };
+                                              # inventory tab: any slot 5-45,
+                                              # or { trash = true };
                                               # offset = [x, y] GUI px from
                                               # the target's centre
 [[step]]
@@ -156,7 +171,9 @@ press = { action = "key.drop", ctrl = true }  # a key binding's default key, or
                                               # physical key; ctrl is optional
 [[step]]
 key_down = { action = "key.forward" }        # held until key_up, which
-                                              # takes the same key
+                                              # takes the same key; repeat =
+                                              # true is the system repeating
+                                              # a key already held
 [[step]]
 focus = false                                 # the window losing focus,
                                               # letting go of held keys and
@@ -241,7 +258,7 @@ An `expect` is retried every frame until it holds or times out. It can check:
 | Check | Fields |
 |---|---|
 | A menu slot | `slot`, `item` (`air` for empty), optional `count`, `components` (types present) and `absent` (types not present) |
-| A living entity | `entity` (kind), optional `variant` (asset name, e.g. `cold`), `name`, `baby`, `glowing`, `villager_type` and `profession` |
+| An entity | `entity` (kind), optional `variant` (asset name, e.g. `cold`, or a painting's, e.g. `kebab`), `name`, `baby`, `glowing`, `villager_type`, `profession` and `item` (what an item frame holds or a thrown item shows) |
 | A dropped item | `item_entity`, optional `count` |
 | An advancement | `advancement` (id) |
 | A chat line | `chat` (text it contains) |
@@ -252,6 +269,7 @@ An `expect` is retried every frame until it holds or times out. It can check:
 | Distant terrain | `distant_terrain = { at = [x, z] }`: the finest distant terrain section holding that block column is meshed and uploaded; `gone = true` for not (Pomme-only) |
 | The local player | `player = { ... }` with any of `health`, `food`, `air` (the air supply in ticks, 300 when full), `level`, `game_mode`, `effect`, `no_effect`, `max_health`, `raining`, `hand`, `dimension`, `day_time`, `position` (within 0.01), `y_rot` (within 0.01), `spectating` (the kind of entity the camera follows, empty for none), `post_effect` (the spectator view effect drawn: `creeper`, `spider`, `invert`, or empty) and `using_item` (an item held in use, such as a raised shield) |
 | The screen outside a world | `screen` (`title`, `server_list`, `direct_connect`, `world_list`, `create_world`), optional `address` (the Direct Connection field) |
+| A drawn button | `button` (its label), in a world or not |
 | The open menu | `menu` (a container's menu type, e.g. `generic_9x3`, or `inventory`, `creative`, `pause`, `sign` (the sign editor), `none`), optional `title`; on the creative screen also `tab` (its vanilla id, e.g. `building_blocks`), `row` (the first catalog row shown) and `search` |
 | A scrolling list | `list`: where an options screen's or Key Binds' list sits, `top`, `end` or `middle` (other lists don't report it yet) |
 | The HUD text | `hud = { ... }` with any of `title`, `subtitle` and `sidebar_title` (`""` when none is shown), `boss_bars` (every name, top to bottom), `sidebar` (every row as `"name number"`, top to bottom), `tab_list` (every listed player as `{ name, game_mode? }`, in tab order), `chat_open` and `action_bar` (`""` when none shows) |
@@ -265,7 +283,7 @@ the first free hotbar slot, 36.
 
 ```sh
 just ingame-server    # prints the port
-just client-dev --features test-harness -- --version 26.2 --username Tester \
+just client-dev --features test-harness -- --version 26.3 --username Tester \
     --quick-access-multiplayer 127.0.0.1:<server port> --harness-port 25599
 ```
 
@@ -279,4 +297,4 @@ echo '{"cmd":"inventory"}' | nc 127.0.0.1 25599
 The commands are `status`, `chat` (`text`), `open_inventory`, `close_menu`,
 `click` (`slot`, `op`), `creative_set_slot` (`slot`, `from`), `inventory`,
 `entities`, `advancements`, `player`, `hud`, `sounds`, `block` (`at`), `look_at` (`at`),
-`mouse_down` and `mouse_up` (`button`), `press` (`action`, a key binding id like `key.drop`, or `key`, an input id like `key.keyboard.j`; optional `ctrl`), `key_down` and `key_up` (the same `action` or `key`, held between them), `bind` (`action`, optional `keys`), `option` (`main_hand`: `left` or `right`; saved as closing its options screen would, so the server is told), `modifiers` (`shift`, held until the next `modifiers`), `hover` (`slot` 36-44 or `catalog` cell in a creative item tab, a `tab` id, or the inventory tab's `trash`; optional `offset`), `cursor` (`at`, GUI px), `cursor_to_button` (`label`), `scroll` (`y`, wheel lines), `text` (`text`), `chat_log` and `screenshot` (`path`, optional `keep_chat`).
+`mouse_down` and `mouse_up` (`button`), `press` (`action`, a key binding id like `key.drop`, or `key`, an input id like `key.keyboard.j`; optional `ctrl`), `key_down` and `key_up` (the same `action` or `key`, held between them; `key_down` takes an optional `repeat`), `bind` (`action`, optional `keys`), `option` (`main_hand`: `left` or `right`; saved as closing its options screen would, so the server is told), `modifiers` (`shift`, held until the next `modifiers`), `hover` (`slot` 36-44 or `catalog` cell in a creative item tab, a `tab` id, or on the inventory tab a `slot` 5-45 or `trash`; optional `offset`), `cursor` (`at`, GUI px), `cursor_to_button` (`label`), `scroll` (`y`, wheel lines), `text` (`text`), `chat_log` and `screenshot` (`path`, optional `keep_chat`).

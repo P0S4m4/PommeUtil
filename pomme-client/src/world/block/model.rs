@@ -329,6 +329,37 @@ impl Direction {
         }
     }
 
+    /// Vanilla `Direction.from3DDataValue`: `abs(id % 6)`, Java's remainder.
+    pub fn from_3d(id: i32) -> Self {
+        Self::VALUES[(id % 6).unsigned_abs() as usize]
+    }
+
+    pub fn is_horizontal(self) -> bool {
+        self.axis() != 1
+    }
+
+    /// Vanilla `Direction.get2DDataValue`; -1 for up and down.
+    pub fn data_2d(self) -> i32 {
+        match self {
+            Direction::South => 0,
+            Direction::West => 1,
+            Direction::North => 2,
+            Direction::East => 3,
+            Direction::Down | Direction::Up => -1,
+        }
+    }
+
+    /// Vanilla `Direction.getCounterClockWise` about Y; up and down stay.
+    pub fn counter_clockwise(self) -> Self {
+        match self {
+            Direction::North => Direction::West,
+            Direction::West => Direction::South,
+            Direction::South => Direction::East,
+            Direction::East => Direction::North,
+            vertical => vertical,
+        }
+    }
+
     /// The index of the direction's axis: 0 for X, 1 for Y, 2 for Z.
     pub fn axis(self) -> usize {
         match self {
@@ -761,7 +792,6 @@ pub enum ItemTintSource {
     Dye { default: u32 },
     Firework { default: u32 },
     Potion { default: u32 },
-    MapColor { default: u32 },
     CustomModelData { index: usize, default: u32 },
     Team { default: u32 },
 }
@@ -832,6 +862,11 @@ fn parse_item_tint_sources(
                 "constant" => Ok(ItemTintSource::Constant(opaque(required_color(
                     value, "value",
                 )?))),
+                // Assets through 26.2: the `map_color` component this read left
+                // the game in 26.3, so the tint is always its default.
+                "map_color" => Ok(ItemTintSource::Constant(opaque(required_color(
+                    value, "default",
+                )?))),
                 "grass" => Ok(ItemTintSource::Grass {
                     color: opaque(grass_colormap.rgb(
                         required_unit_float(value, "temperature")?,
@@ -845,9 +880,6 @@ fn parse_item_tint_sources(
                     default: required_color(value, "default")?,
                 }),
                 "potion" => Ok(ItemTintSource::Potion {
-                    default: required_color(value, "default")?,
-                }),
-                "map_color" => Ok(ItemTintSource::MapColor {
                     default: required_color(value, "default")?,
                 }),
                 "custom_model_data" => {
@@ -873,6 +905,15 @@ fn parse_item_tint_sources(
             }
         })
         .collect()
+}
+
+/// `blockstates/(glow_)item_frame.json`'s model for `map=false`.
+pub fn item_frame_model_key(glow: bool) -> &'static str {
+    if glow {
+        "block/glow_item_frame"
+    } else {
+        "block/item_frame"
+    }
 }
 
 pub fn bake_item_models(
@@ -1019,10 +1060,16 @@ pub fn bake_item_models(
             continue;
         }
         bake(item_name, &parts);
-        for (charge, node) in charge_type_cases(&json) {
+        let variants = select_cases(&json, "charge_type")
+            .into_iter()
+            .map(|(charge, node)| (charge_model_key(item_name, charge), node))
+            .chain(block_state_cases(&json).map(|(property, value, node)| {
+                (block_state_model_key(item_name, property, value), node)
+            }));
+        for (key, node) in variants {
             let mut parts = Vec::new();
             collect_parts_from_node(node, None, &mut parts);
-            bake(&charge_model_key(item_name, charge), &parts);
+            bake(&key, &parts);
         }
         // The bundle's selected-item model composes these around the
         // selected stack at draw time.
@@ -1086,6 +1133,17 @@ pub fn bake_item_models(
         shield.gui_light,
     );
     register_special("shield", &shield, model);
+
+    // `BlockStateDefinitions.getItemFrameFakeState`'s models, which
+    // `ItemFrameRenderer` draws the frame with; the `block/` keys can't
+    // collide with an item's name.
+    for glow in [false, true] {
+        let key = item_frame_model_key(glow);
+        let resolved = resolve_model(key, inputs, &mut model_cache);
+        if let Some(baked) = bake_resolved_model(&resolved, 0, 0, false, Tint::None) {
+            item_models.insert(key.to_string(), baked);
+        }
+    }
 
     tracing::info!(
         "Baked {} item models, {} flat items, and registered {} generated-item textures",
@@ -1520,12 +1578,39 @@ pub fn charge_model_key(item_name: &str, charge: &str) -> String {
     format!("__pomme_{item_name}_charge_{charge}")
 }
 
-/// Each `when` of an item definition's root `minecraft:charge_type` select,
-/// with its model node.
-fn charge_type_cases(json: &serde_json::Value) -> Vec<(&str, &serde_json::Value)> {
-    let Some(root) = json.get("model").filter(|root| {
-        node_type(root) == Some("select") && node_property(root) == Some("charge_type")
-    }) else {
+/// The item-model key a root `minecraft:block_state` select's case bakes
+/// under, for a stack whose `block_state` component sets `property` to
+/// `value` (vanilla `ItemBlockState`).
+pub fn block_state_model_key(item_name: &str, property: &str, value: &str) -> String {
+    format!("__pomme_{item_name}_block_state_{property}_{value}")
+}
+
+/// Each case of an item definition's root `minecraft:block_state` select: the
+/// block state property it reads, the value, and the model node.
+fn block_state_cases(
+    json: &serde_json::Value,
+) -> impl Iterator<Item = (&str, &str, &serde_json::Value)> {
+    let property = json
+        .get("model")
+        .and_then(|root| root.get("block_state_property"))
+        .and_then(serde_json::Value::as_str);
+    property.into_iter().flat_map(move |property| {
+        select_cases(json, "block_state")
+            .into_iter()
+            .map(move |(value, node)| (property, value, node))
+    })
+}
+
+/// Each `when` of an item definition's root select on `property`, with its
+/// model node.
+fn select_cases<'a>(
+    json: &'a serde_json::Value,
+    property: &str,
+) -> Vec<(&'a str, &'a serde_json::Value)> {
+    let Some(root) = json
+        .get("model")
+        .filter(|root| node_type(root) == Some("select") && node_property(root) == Some(property))
+    else {
         return Vec::new();
     };
     let cases = root.get("cases").and_then(serde_json::Value::as_array);
@@ -3017,30 +3102,32 @@ mod tests {
     }
 
     #[test]
-    fn item_tint_parser_keeps_arbitrary_palette_length_and_all_26_2_codecs() {
+    fn item_tint_parser_keeps_arbitrary_palette_length_and_all_26_3_codecs() {
         let values = vec![
             serde_json::json!({"type": "minecraft:constant", "value": 0x010203}),
             serde_json::json!({"type": "minecraft:dye", "default": 0x111213}),
             serde_json::json!({"type": "minecraft:firework", "default": 0x212223}),
             serde_json::json!({"type": "minecraft:potion", "default": 0x313233}),
-            serde_json::json!({"type": "minecraft:map_color", "default": 0x414243}),
             serde_json::json!({
                 "type": "minecraft:custom_model_data",
                 "index": 7,
                 "default": 0x515253
             }),
             serde_json::json!({"type": "minecraft:team", "default": 0x616263}),
+            // 26.2's, which reads as its default.
+            serde_json::json!({"type": "minecraft:map_color", "default": 0x414243}),
         ];
         let tints = parse_tints(&values).unwrap();
         assert_eq!(tints.len(), values.len());
         assert_eq!(
-            tints[5],
+            tints[4],
             ItemTintSource::CustomModelData {
                 index: 7,
                 default: 0x515253
             }
         );
-        assert_eq!(tints[6], ItemTintSource::Team { default: 0x616263 });
+        assert_eq!(tints[5], ItemTintSource::Team { default: 0x616263 });
+        assert_eq!(tints[6], ItemTintSource::Constant(0xFF414243));
     }
 
     #[test]
@@ -3208,7 +3295,7 @@ mod tests {
             ],
             "fallback": {"type": "minecraft:model", "model": "item/x"}
         }});
-        let cases: Vec<_> = charge_type_cases(&json)
+        let cases: Vec<_> = select_cases(&json, "charge_type")
             .into_iter()
             .map(|(when, node)| (when, node["model"].as_str().unwrap()))
             .collect();
@@ -3221,7 +3308,28 @@ mod tests {
             ]
         );
         let trim = serde_json::json!({"model": {"type": "minecraft:select", "property": "minecraft:trim_material", "cases": []}});
-        assert!(charge_type_cases(&trim).is_empty());
+        assert!(select_cases(&trim, "charge_type").is_empty());
+    }
+
+    #[test]
+    fn block_state_cases_name_the_property_they_read() {
+        let json = serde_json::json!({"model": {
+            "type": "minecraft:select",
+            "property": "minecraft:block_state",
+            "block_state_property": "level",
+            "cases": [
+                {"when": "0", "model": {"type": "minecraft:model", "model": "item/light_00"}},
+                {"when": "15", "model": {"type": "minecraft:model", "model": "item/light_15"}},
+            ],
+        }});
+        let cases: Vec<_> = block_state_cases(&json)
+            .map(|(property, value, _)| (property, value))
+            .collect();
+        assert_eq!(cases, [("level", "0"), ("level", "15")]);
+        assert_eq!(
+            block_state_model_key("light", "level", "15"),
+            "__pomme_light_block_state_level_15"
+        );
     }
 
     #[test]

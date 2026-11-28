@@ -54,6 +54,9 @@ pub const CATEGORY_BLOCKS: u8 = SoundCategory::Blocks as u8;
 /// pickup).
 pub const CATEGORY_PLAYERS: u8 = SoundCategory::Players as u8;
 
+/// `SoundSource::HOSTILE` index, for client-side monster sounds.
+pub const CATEGORY_HOSTILE: u8 = SoundCategory::Hostile as u8;
+
 /// `SoundSource::NEUTRAL` index, for client-side mob sounds.
 pub const CATEGORY_NEUTRAL: u8 = SoundCategory::Neutral as u8;
 
@@ -95,16 +98,11 @@ impl SoundRef {
         Self::event(id.strip_prefix("minecraft:").unwrap_or(id))
     }
 
-    /// An item component's sound, which items still carry as azalea's holder.
-    pub fn resolve(
-        holder: &pomme_registry::Holder<
-            pomme_registry::builtin::SoundEvent,
-            azalea_core::sound::CustomSound,
-        >,
-    ) -> Self {
-        match holder {
+    /// An item component's sound.
+    pub fn of_item(sound: &pomme_item::components::Sound) -> Self {
+        match sound {
             pomme_registry::Holder::Reference(event) => Self::from_id(event.to_str()),
-            pomme_registry::Holder::Direct(custom) => Self::from_id(&custom.sound_id.to_string()),
+            pomme_registry::Holder::Direct(custom) => Self::from_id(&custom.location.to_string()),
         }
     }
 
@@ -248,8 +246,8 @@ impl AudioEngine {
                 Ok(Err(e)) => {
                     tracing::warn!(
                         "audio disabled: failed to initialize OpenAL ({e}). \
-                         Releases ship the library next to the binary; for a dev \
-                         build run `just openal` to stage it."
+                         Releases carry the library; for a dev build run \
+                         `just openal` to stage it."
                     );
                     let _ = handle.join();
                     (None, None)
@@ -670,8 +668,25 @@ impl AudioEngine {
     }
 }
 
-impl Drop for AudioEngine {
-    fn drop(&mut self) {
+impl AudioEngine {
+    /// Starts the engine again from `resources`. The running worker stops
+    /// first: OpenAL's current context belongs to the process, so one made
+    /// current while the old worker still lived would be detached again
+    /// when that worker destroyed its own.
+    pub fn restart(
+        &mut self,
+        resources: &dyn ResourceManager,
+        volumes: [f32; SoundCategory::COUNT],
+    ) {
+        self.restart_with(|| Self::new(resources, volumes));
+    }
+
+    fn restart_with(&mut self, start: impl FnOnce() -> Self) {
+        self.shut_down();
+        *self = start();
+    }
+
+    fn shut_down(&mut self) {
         if let Some(tx) = self.command_tx.take() {
             let _ = tx.send(AudioCommand::Shutdown);
         }
@@ -680,6 +695,12 @@ impl Drop for AudioEngine {
         {
             tracing::warn!("audio worker panicked during shutdown");
         }
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        self.shut_down();
     }
 }
 
@@ -1184,6 +1205,15 @@ fn category_gain(volumes: &[f32; SoundCategory::COUNT], category: SoundCategory)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_stops_the_old_worker_before_starting_the_new_one() {
+        let (mut engine, _events, commands) = AudioEngine::for_test();
+        engine.restart_with(|| {
+            assert!(matches!(commands.try_recv(), Ok(AudioCommand::Shutdown)));
+            AudioEngine::silent()
+        });
+    }
 
     #[test]
     fn listener_vectors_match_vanilla_axes() {

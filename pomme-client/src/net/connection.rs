@@ -200,6 +200,7 @@ pub async fn connect_to_server(
     if !no_config {
         send_login(&mut conn, ServerboundLogin::LoginAcknowledged).await?;
     }
+    send_ordered(&event_tx, NetworkEvent::LoggedIn);
 
     let joined = if no_config {
         tracing::info!("Skipping configuration phase");
@@ -261,7 +262,7 @@ struct Joined {
 
 /// What a configuration phase leaves the session with.
 struct Configured {
-    registries: std::sync::Arc<azalea_core::registry_holder::RegistryHolder>,
+    registries: std::sync::Arc<crate::net::registry_holder::RegistryHolder>,
     dialogs: std::sync::Arc<DialogRegistry>,
 }
 
@@ -448,7 +449,7 @@ async fn handle_encryption(
     uuid: &uuid::Uuid,
     access_token: Option<&str>,
 ) -> Result<(), ConnectionError> {
-    let e = azalea_crypto::encrypt(&hello.public_key, &hello.challenge)
+    let e = super::crypt::key_exchange(&hello.public_key, &hello.challenge)
         .map_err(ConnectionError::Encryption)?;
 
     if hello.should_authenticate {
@@ -469,7 +470,7 @@ async fn handle_encryption(
     }
 
     let key = ServerboundLogin::Key {
-        key: e.encrypted_public_key,
+        key: e.encrypted_secret_key,
         encrypted_challenge: e.encrypted_challenge,
     };
     send_login(conn, key).await?;
@@ -621,11 +622,7 @@ async fn config_sequence(
                 write_config_frame(conn, response.encode()).await?;
             }
             ConfigFrame::ResourcePack(packet) => {
-                if let Some(reply) =
-                    super::resource_pack_wire::handle_resource_pack_packet(packet, event_tx)
-                {
-                    write_config_packet(conn, &reply).await?;
-                }
+                super::resource_pack_wire::handle_resource_pack_packet(packet, event_tx);
             }
             // The other lifecycle packets belong to the game phase.
             ConfigFrame::Lifecycle(_) => {}
@@ -635,22 +632,20 @@ async fn config_sequence(
 
 /// The synced biome registry, in protocol-id order.
 pub(crate) fn biome_registry(
-    holder: &azalea_core::registry_holder::RegistryHolder,
-) -> Option<&azalea_core::registry_holder::RegistryType<simdnbt::owned::NbtCompound>> {
-    holder
-        .extra
-        .get(&pomme_registry::identifier::Identifier::new(
-            "minecraft:worldgen/biome",
-        ))
+    holder: &crate::net::registry_holder::RegistryHolder,
+) -> Option<&crate::net::registry_holder::Registry> {
+    holder.get(&pomme_registry::identifier::Identifier::new(
+        "minecraft:worldgen/biome",
+    ))
 }
 
 /// How many biomes chunk sections can name.
-pub(crate) fn biome_count(holder: &azalea_core::registry_holder::RegistryHolder) -> usize {
+pub(crate) fn biome_count(holder: &crate::net::registry_holder::RegistryHolder) -> usize {
     biome_registry(holder).map_or(0, |registry| registry.map.len())
 }
 
 fn extract_biome_climate(
-    holder: &azalea_core::registry_holder::RegistryHolder,
+    holder: &crate::net::registry_holder::RegistryHolder,
 ) -> std::collections::HashMap<u32, crate::renderer::chunk::mesher::BiomeClimate> {
     use crate::renderer::chunk::mesher::{BiomeClimate, GrassColorModifier, int_to_rgb};
 
@@ -731,11 +726,10 @@ fn nbt_color_from_compound(compound: &simdnbt::owned::NbtCompound, key: &str) ->
 }
 
 pub(super) fn chat_types_from_registry_holder(
-    holder: &azalea_core::registry_holder::RegistryHolder,
+    holder: &crate::net::registry_holder::RegistryHolder,
 ) -> super::chat::ChatTypeRegistry {
     let key: pomme_registry::identifier::Identifier = "minecraft:chat_type".into();
     let entries = holder
-        .extra
         .get(&key)
         .map(|registry| registry.map.values().cloned().collect())
         .unwrap_or_default();
@@ -750,11 +744,10 @@ fn dialog_registry_key() -> pomme_registry::identifier::Identifier {
 }
 
 fn dialog_registry(
-    holder: &azalea_core::registry_holder::RegistryHolder,
+    holder: &crate::net::registry_holder::RegistryHolder,
     tags: std::collections::HashMap<String, Vec<usize>>,
 ) -> DialogRegistry {
     let entries = holder
-        .extra
         .get(&dialog_registry_key())
         .map(|registry| {
             registry
@@ -786,12 +779,21 @@ fn registry_tags(
     )
 }
 
-/// Forwards the item and `minecraft:block` tags of an `update_tags` packet.
+/// Forwards the item and `minecraft:block` tags of an `update_tags` packet,
+/// and the placeable paintings.
 fn forward_tags(event_tx: &Sender<NetworkEvent>, tags: &Tags) {
     send_ordered(
         event_tx,
         NetworkEvent::ItemTags(super::recipe_wire::item_tags(tags)),
     );
+    if let Some(paintings) = tags.get(super::PAINTING_VARIANT_REGISTRY) {
+        let placeable = paintings
+            .iter()
+            .find(|(name, _)| name.as_str() == "minecraft:placeable")
+            .map(|(_, elements)| elements.clone())
+            .unwrap_or_default();
+        send_ordered(event_tx, NetworkEvent::PlaceablePaintings(placeable));
+    }
     let Some(tags) = tags.get("minecraft:block") else {
         return;
     };
@@ -889,9 +891,8 @@ async fn game_loop(
             // server on a bounded pipe can deadlock; split the writer out.
             tokio::select! {
                 Some(out) = outbound_rx.recv() => {
-                    if let Some(frame) = outbound_frame(out, translation, &mut chat, &shared_tree)? {
-                        write_game_frame(&mut conn.writer, translation, frame).await?;
-                    }
+                    write_outbound(&mut conn.writer, out, translation, &mut chat, &shared_tree)
+                        .await?;
                     continue;
                 }
                 Some(key_pair) = key_pair_rx.recv() => {
@@ -967,10 +968,8 @@ async fn game_loop(
                 // miss this ack; the next login resets the tracker anyway.
                 send_ordered(event_tx, NetworkEvent::Reconfiguring);
                 while let Ok(out) = outbound_rx.try_recv() {
-                    if let Some(frame) = outbound_frame(out, translation, &mut chat, &shared_tree)?
-                    {
-                        write_game_frame(&mut conn.writer, translation, frame).await?;
-                    }
+                    write_outbound(&mut conn.writer, out, translation, &mut chat, &shared_tree)
+                        .await?;
                 }
                 if let Some(frame) = chat.flush_ack() {
                     write_game_frame(&mut conn.writer, translation, frame).await?;
@@ -1032,7 +1031,28 @@ async fn game_loop(
 pub(super) const START_CONFIGURATION: super::RawRead<()> =
     |name, _| (name == "start_configuration").then_some(Ok(()));
 
-/// The frame one queued outbound item writes, if any.
+/// Writes what one queued outbound item sends, if anything.
+async fn write_outbound(
+    writer: &mut RawWriter,
+    out: Outbound,
+    translation: Option<&super::translate::TranslationSession>,
+    chat: &mut ChatSender,
+    tree: &crate::net::commands::SharedCommandTree,
+) -> Result<(), ConnectionError> {
+    if let Outbound::UseSwing(hand) = out {
+        // Already the wire version's frame: the native one has no such packet.
+        if let Some(frame) = translation.and_then(|t| t.use_swing_frame(hand)) {
+            writer.write(&frame).await?;
+        }
+        return Ok(());
+    }
+    if let Some(frame) = outbound_frame(out, translation, chat, tree)? {
+        write_game_frame(writer, translation, frame).await?;
+    }
+    Ok(())
+}
+
+/// The native-layout frame one queued outbound item writes, if any.
 fn outbound_frame(
     out: Outbound,
     translation: Option<&super::translate::TranslationSession>,
@@ -1059,6 +1079,7 @@ fn outbound_frame(
             None
         }
         Outbound::ChatMark(mark) => chat.mark(*mark),
+        Outbound::UseSwing(_) => None,
         Outbound::CustomClick { id, payload } => {
             custom_click_frame(Phase::Game, &id, payload.as_ref())
         }
@@ -1152,71 +1173,62 @@ mod tests {
 
     use super::*;
 
-    /// Game-phase `update_tags` and `start_configuration` read raw.
+    /// Clientbound packet `name` of `phase`: its id, then `payload`.
+    fn frame(phase: Phase, name: &str, payload: &[u8]) -> Vec<u8> {
+        let id = PacketTable::native().id(phase, Direction::Clientbound, name);
+        let mut frame = Vec::new();
+        pomme_protocol::wire::write_varint(&mut frame, id.unwrap());
+        frame.extend(payload);
+        frame
+    }
+
+    /// Game-phase `update_tags` and `start_configuration` read raw, from the
+    /// game's own `update_tags`.
     #[test]
     fn game_tags_and_start_configuration_read_raw() {
-        use azalea_protocol::common::tags::{TagMap, Tags as AzaleaTags};
-        use azalea_protocol::packets::game::{
-            ClientboundGamePacket, c_start_configuration, c_update_tags,
-        };
-
-        let tag = |name: &str, elements: Vec<i32>| AzaleaTags {
-            name: name.into(),
-            elements,
-        };
-        let map = TagMap(
-            [
-                (
-                    "minecraft:block".into(),
-                    vec![tag("minecraft:logs", vec![1, 300])],
-                ),
-                (
-                    DIALOG_REGISTRY.into(),
-                    vec![tag("minecraft:pause_screen_additions", vec![2])],
-                ),
-            ]
-            .into_iter()
-            .collect(),
+        let additions = "minecraft:pause_screen_additions".to_owned();
+        let update = frame(
+            Phase::Game,
+            "update_tags",
+            &pomme_protocol::vanilla_fixtures::case("update_tags/two_registries"),
         );
-        let frame = azalea_protocol::write::serialize_packet(&ClientboundGamePacket::UpdateTags(
-            c_update_tags::ClientboundUpdateTags { tags: map },
-        ))
-        .unwrap();
-        let tags = crate::net::read_raw_frame(&frame, pomme_protocol::tags::read)
+        let tags = crate::net::read_raw_frame(&update, pomme_protocol::tags::read)
             .unwrap()
             .unwrap();
         let expected: Tags = [
             (
                 "minecraft:block".to_owned(),
-                [("minecraft:logs".to_owned(), vec![1, 300])].into(),
+                [
+                    ("minecraft:logs".to_owned(), vec![1, 300]),
+                    ("minecraft:empty".to_owned(), vec![]),
+                ]
+                .into(),
             ),
             (
                 DIALOG_REGISTRY.to_owned(),
-                [("minecraft:pause_screen_additions".to_owned(), vec![2])].into(),
+                [(additions.clone(), vec![2])].into(),
             ),
         ]
         .into();
         assert_eq!(tags, expected);
-        assert!(crate::net::read_raw_frame(&frame, START_CONFIGURATION).is_none());
+        assert!(crate::net::read_raw_frame(&update, START_CONFIGURATION).is_none());
 
         assert_eq!(
             registry_tags(&tags, DIALOG_REGISTRY),
-            Some([("minecraft:pause_screen_additions".to_owned(), vec![2])].into())
+            Some([(additions, vec![2])].into())
         );
         let (tx, rx) = crossbeam_channel::unbounded();
         forward_tags(&tx, &tags);
         assert!(rx.try_iter().any(|event| matches!(
             event,
-            NetworkEvent::BlockTags { tags } if tags == [("minecraft:logs".to_owned(), vec![1, 300])]
+            NetworkEvent::BlockTags { tags } if tags.contains(&("minecraft:logs".to_owned(), vec![1, 300]))
         )));
 
-        let frame =
-            azalea_protocol::write::serialize_packet(&ClientboundGamePacket::StartConfiguration(
-                c_start_configuration::ClientboundStartConfiguration,
-            ))
-            .unwrap();
         assert!(matches!(
-            crate::net::read_raw_frame(&frame, START_CONFIGURATION),
+            crate::net::read_raw_frame(
+                &frame(Phase::Game, "start_configuration", &[]),
+                START_CONFIGURATION
+            ),
             Some(Ok(()))
         ));
     }
@@ -1228,8 +1240,10 @@ mod tests {
     fn filled_biome_entries_carry_their_climate() {
         use pomme_registry::identifier::Identifier;
 
-        let holder = crate::net::known_packs::filled_holder("worldgen/biome");
-        let plains_id = holder.extra[&Identifier::new("minecraft:worldgen/biome")]
+        let holder = crate::net::known_packs::filled_holder(NATIVE.protocol, "worldgen/biome")
+            .expect("biomes fill");
+        let plains_id = biome_registry(&holder)
+            .expect("biomes")
             .map
             .get_index_of(&Identifier::new("minecraft:plains"))
             .expect("plains biome") as u32;
@@ -1325,39 +1339,51 @@ mod tests {
         ));
     }
 
-    /// The whole join over an in-memory pipe, against a peer that sends only
-    /// the two frames the client actually requires: login finished, then
-    /// finish configuration. No registry data, no compression, no encryption.
     #[tokio::test]
     async fn joins_an_integrated_server_over_the_pipe() {
-        use azalea_auth::game_profile::GameProfile;
-        use azalea_protocol::packets::config::c_finish_configuration::ClientboundFinishConfiguration;
-        use azalea_protocol::packets::config::{ClientboundConfigPacket, ServerboundConfigPacket};
-        use azalea_protocol::packets::handshake::ServerboundHandshakePacket;
-        use azalea_protocol::packets::login::c_login_finished::ClientboundLoginFinished;
-        use azalea_protocol::packets::login::{ClientboundLoginPacket, ServerboundLoginPacket};
-        use azalea_protocol::read::deserialize_packet;
+        joins_over_the_pipe(false).await;
+    }
+
+    /// The server asks for encryption without authentication: everything
+    /// after the client's key is encrypted both ways.
+    #[tokio::test]
+    async fn joins_a_server_that_turns_encryption_on() {
+        joins_over_the_pipe(true).await;
+    }
+
+    /// The whole join over an in-memory pipe, against a peer that sends only
+    /// the frames the client actually requires: the hello when `encrypted`,
+    /// login finished, then finish configuration. No registry data and no
+    /// compression.
+    async fn joins_over_the_pipe(encrypted: bool) {
+        use pomme_protocol::codec::Reader;
+        use pomme_protocol::wire::{write_utf, write_varint};
         use uuid::Uuid;
 
         use crate::net::conn::memory_pipes;
 
-        /// The next packet the client sent, in whichever phase the caller
-        /// names.
-        async fn sent<P: azalea_protocol::packets::ProtocolPacket + std::fmt::Debug>(
-            peer: &mut Conn,
-        ) -> P {
-            deserialize_packet(&mut std::io::Cursor::new(
-                &peer.reader.read().await.unwrap(),
-            ))
-            .unwrap()
+        /// The payload of the next packet the client sent, which is `name`
+        /// of `phase`.
+        async fn sent(peer: &mut Conn, phase: Phase, name: &str) -> Vec<u8> {
+            let frame = peer.reader.read().await.unwrap();
+            let mut r = Reader::new(&frame);
+            assert_eq!(
+                PacketTable::native().name_of(phase, Direction::Serverbound, r.varint().unwrap()),
+                Some(name)
+            );
+            frame[r.pos()..].to_vec()
         }
 
-        async fn send<P: azalea_protocol::packets::ProtocolPacket + std::fmt::Debug>(
-            peer: &mut Conn,
-            packet: &P,
-        ) {
-            let frame = azalea_protocol::write::serialize_packet(packet).unwrap();
-            peer.writer.write(&frame).await.unwrap();
+        async fn send(peer: &mut Conn, phase: Phase, name: &str, payload: &[u8]) {
+            peer.writer
+                .write(&frame(phase, name, payload))
+                .await
+                .unwrap();
+        }
+
+        fn byte_array(out: &mut Vec<u8>, bytes: &[u8]) {
+            write_varint(out, bytes.len() as u32);
+            out.extend(bytes);
         }
 
         let (client_end, server_end) = memory_pipes();
@@ -1384,52 +1410,59 @@ mod tests {
             packet_rx,
         ));
 
-        assert!(matches!(
-            sent(&mut peer).await,
-            ServerboundHandshakePacket::Intention(p) if p.protocol_version == NATIVE.protocol
-        ));
-        assert!(matches!(
-            sent(&mut peer).await,
-            ServerboundLoginPacket::Hello(p) if p.name == "Steve"
-        ));
+        let intention = sent(&mut peer, Phase::Handshake, "intention").await;
+        assert_eq!(Reader::new(&intention).var_i32(), Ok(NATIVE.protocol));
+        let hello = sent(&mut peer, Phase::Login, "hello").await;
+        assert_eq!(Reader::new(&hello).utf(16), Ok("Steve"));
 
-        let finished = ClientboundLoginPacket::LoginFinished(ClientboundLoginFinished {
-            game_profile: GameProfile::new(Uuid::nil(), "Steve".to_owned()),
-            session_id: Uuid::nil(),
-        });
-        send(&mut peer, &finished).await;
+        if encrypted {
+            let server = crate::net::crypt::ServerKey::new();
+            let challenge = [7, 3, 9, 1];
+            // An empty server id, the key, the challenge, and no
+            // authentication.
+            let mut hello = vec![0];
+            byte_array(&mut hello, &server.public_key);
+            byte_array(&mut hello, &challenge);
+            hello.push(0);
+            send(&mut peer, Phase::Login, "hello", &hello).await;
 
-        assert!(matches!(
-            sent(&mut peer).await,
-            ServerboundLoginPacket::LoginAcknowledged(_)
-        ));
-        assert!(matches!(
-            sent(&mut peer).await,
-            ServerboundConfigPacket::CustomPayload(p) if p.identifier.to_string() == "minecraft:brand"
-        ));
-        assert!(matches!(
-            sent(&mut peer).await,
-            ServerboundConfigPacket::ClientInformation(p) if p.information.view_distance == 8
-        ));
+            let key = sent(&mut peer, Phase::Login, "key").await;
+            let mut r = Reader::new(&key);
+            let secret = server.decrypt(r.byte_array(256).unwrap());
+            assert_eq!(server.decrypt(r.byte_array(256).unwrap()), challenge);
+            peer.set_encryption_key(secret.try_into().unwrap());
+        }
 
-        let finish = ClientboundConfigPacket::FinishConfiguration(ClientboundFinishConfiguration);
-        send(&mut peer, &finish).await;
+        // Steve's profile with no properties, then the session id.
+        let mut finished = Uuid::nil().as_bytes().to_vec();
+        write_utf(&mut finished, "Steve");
+        finished.push(0);
+        finished.extend(Uuid::nil().as_bytes());
+        send(&mut peer, Phase::Login, "login_finished", &finished).await;
 
-        assert!(matches!(
-            sent(&mut peer).await,
-            ServerboundConfigPacket::FinishConfiguration(_)
-        ));
+        sent(&mut peer, Phase::Login, "login_acknowledged").await;
+        let brand = sent(&mut peer, Phase::Configuration, "custom_payload").await;
+        assert_eq!(Reader::new(&brand).identifier(), Ok("minecraft:brand"));
+        let information = sent(&mut peer, Phase::Configuration, "client_information").await;
+        let mut r = Reader::new(&information);
+        r.utf(16).unwrap();
+        assert_eq!(r.u8(), Ok(8), "the view distance");
 
-        // Protocol selection precedes configuration; the remaining events
-        // arrive as soon as configuration ends, before any game packet.
+        send(&mut peer, Phase::Configuration, "finish_configuration", &[]).await;
+        sent(&mut peer, Phase::Configuration, "finish_configuration").await;
+
+        // Protocol selection and the end of login precede configuration; the
+        // remaining events arrive as soon as configuration ends, before any
+        // game packet.
         let events: Vec<_> = std::iter::from_fn(|| event_rx.recv().ok())
-            .take(3)
+            .take(4)
             .collect();
         assert!(
             matches!(events[0], NetworkEvent::ProtocolSelected { protocol } if protocol == NATIVE.protocol)
         );
-        assert!(matches!(events[1], NetworkEvent::BiomeColors { .. }));
-        assert!(matches!(events[2], NetworkEvent::Connected));
+        assert!(matches!(events[1], NetworkEvent::LoggedIn));
+        assert!(matches!(events[2], NetworkEvent::BiomeColors { .. }));
+        assert!(matches!(events[3], NetworkEvent::Connected));
 
         client.abort();
     }

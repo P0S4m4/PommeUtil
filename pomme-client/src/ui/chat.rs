@@ -4,13 +4,12 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use azalea_inventory::components::{AttributeModifiers, MaxDamage, Rarity};
-use azalea_inventory::default_components::get_default_component;
+use pomme_item::components::{AttributeModifiers, MaxDamage, Rarity};
 use pomme_registry::builtin::ItemKind;
 use simdnbt::owned::{NbtCompound, NbtTag};
 
 use super::common;
-use super::common::LINE_HEIGHT;
+use super::confirm_screen::{CONFIRM_BUTTON_WIDTH, ConfirmScreen};
 use crate::app::input::KeyBindings;
 use crate::chat_component::{
     Argument, ClickEvent, Component, HoverEvent, ResolvedStyle, list_elements, normalize_identifier,
@@ -2268,173 +2267,8 @@ const QUEUE_EXPAND_ID: &str = "minecraft:internal/expand_chat_queue";
 /// Vanilla `ChatComponent.GO_TO_RESTRICTIONS_SCREEN`.
 const GO_TO_RESTRICTIONS_SCREEN: &str = "minecraft:internal/go_to_restrictions_screen";
 
-/// `Button.DEFAULT_WIDTH`.
-const CONFIRM_BUTTON_WIDTH: i32 = 150;
 /// `ConfirmLinkScreen.BUTTON_WIDTH`.
 const CONFIRM_LINK_BUTTON_WIDTH: i32 = 100;
-/// `ConfirmScreen.addMessage`'s `setMaxRows`.
-const CONFIRM_MESSAGE_MAX_ROWS: usize = 15;
-
-/// Vanilla `ConfirmScreen`: title, wrapped message, optional extra line and a
-/// button row in a vertical `LinearLayout` centred on the screen.
-struct ConfirmScreen {
-    title: Component,
-    message: Component,
-    /// `ConfirmLinkScreen.addAdditionalText`'s warning.
-    warning: Option<Component>,
-    /// Lang key and gui-unit width of each button, left to right.
-    buttons: Vec<(&'static str, i32)>,
-}
-
-/// A text line's top-left in gui units.
-struct PlacedLine {
-    x: i32,
-    y: i32,
-    spans: Vec<TextSpan>,
-}
-
-/// [`ConfirmScreen`] positions in gui units; buttons as `[x, y, w, h]`.
-struct ConfirmLayout {
-    lines: Vec<PlacedLine>,
-    buttons: Vec<[i32; 4]>,
-}
-
-impl ConfirmScreen {
-    /// `ConfirmScreen.init` + `repositionElements` on a `width` x `height`
-    /// gui-unit screen. Vertical spacing 8, children centred; the button row
-    /// has spacing 4 and 16 padding above each button.
-    fn layout(
-        &self,
-        width: i32,
-        height: i32,
-        width0: &dyn Fn(&[TextSpan]) -> f32,
-    ) -> ConfirmLayout {
-        let text_width = |spans: &[TextSpan]| width0(spans).round() as i32;
-
-        let title = format_component_spans(&self.title, common::WHITE);
-        // MultiLineTextWidget(maxWidth = width - 50, maxRows = 15, centred);
-        // MultiLineLabel ends a cut-off last row with an ellipsis.
-        let max_width = (width - 50).max(1);
-        let mut message = wrap_spans(
-            &format_component_spans(&self.message, common::WHITE),
-            max_width as f32,
-            width0,
-        );
-        if message.len() > CONFIRM_MESSAGE_MAX_ROWS {
-            message.truncate(CONFIRM_MESSAGE_MAX_ROWS);
-            let last = message.last_mut().expect("15 rows");
-            *last = clip_spans(last, width0(last), width0);
-        }
-        let message_width = message
-            .iter()
-            .map(|line| text_width(line))
-            .max()
-            .unwrap_or(0)
-            .min(max_width);
-        let warning = self
-            .warning
-            .as_ref()
-            .map(|warning| format_component_spans(warning, common::WHITE));
-        let row_width =
-            self.buttons.iter().map(|(_, w)| w).sum::<i32>() + 4 * (self.buttons.len() as i32 - 1);
-
-        let title_width = text_width(&title);
-        let mut children = vec![
-            (title_width, LINE_HEIGHT),
-            (message_width, message.len() as i32 * LINE_HEIGHT),
-        ];
-        let warning_width = warning.as_deref().map(text_width);
-        if let Some(warning_width) = warning_width {
-            children.push((warning_width, LINE_HEIGHT));
-        }
-        children.push((row_width, 16 + 20));
-        let layout_width = children.iter().map(|&(w, _)| w).max().unwrap_or(0);
-        let layout_height =
-            children.iter().map(|&(_, h)| h).sum::<i32>() + 8 * (children.len() as i32 - 1);
-        // `FrameLayout.centerInRectangle` truncates the half offsets.
-        let left = (width - layout_width) / 2;
-        let centred = |child_width: i32| left + (layout_width - child_width) / 2;
-        let mut y = (height - layout_height) / 2;
-
-        let mut lines = vec![PlacedLine {
-            x: centred(title_width),
-            y,
-            spans: title,
-        }];
-        y += LINE_HEIGHT + 8;
-        let mid_x = centred(message_width) + message_width / 2;
-        for line in message {
-            lines.push(PlacedLine {
-                x: mid_x - text_width(&line) / 2,
-                y,
-                spans: line,
-            });
-            y += LINE_HEIGHT;
-        }
-        y += 8;
-        if let (Some(spans), Some(warning_width)) = (warning, warning_width) {
-            lines.push(PlacedLine {
-                x: centred(warning_width),
-                y,
-                spans,
-            });
-            y += LINE_HEIGHT + 8;
-        }
-        let mut x = centred(row_width);
-        let buttons = self
-            .buttons
-            .iter()
-            .map(|&(_, w)| {
-                let rect = [x, y + 16, w, 20];
-                x += w + 4;
-                rect
-            })
-            .collect();
-        ConfirmLayout { lines, buttons }
-    }
-
-    /// Draws the screen and returns its button rectangles in pixels.
-    fn push(
-        &self,
-        elements: &mut Vec<MenuElement>,
-        cursor: (f32, f32),
-        screen_w: f32,
-        screen_h: f32,
-        gs: f32,
-        width0: &dyn Fn(&[TextSpan]) -> f32,
-    ) -> Vec<[f32; 4]> {
-        // TODO: vanilla also blurs the world behind in-world screens
-        // (`Screen.extractBlurredBackground`).
-        common::push_menu_background(elements, screen_w, screen_h);
-        let layout = self.layout(
-            (screen_w / gs).ceil() as i32,
-            (screen_h / gs).ceil() as i32,
-            width0,
-        );
-        let fs = common::FONT_SIZE * gs;
-        for line in layout.lines {
-            elements.push(MenuElement::McText {
-                x: line.x as f32 * gs,
-                y: line.y as f32 * gs,
-                spans: line.spans,
-                scale: fs,
-                centered: false,
-                shadow: true,
-            });
-        }
-        layout
-            .buttons
-            .iter()
-            .zip(&self.buttons)
-            .map(|(rect, (key, _))| {
-                let [x, y, w, h] = rect.map(|v| v as f32 * gs);
-                let label = crate::lang::translate(key).unwrap_or(key);
-                common::push_button(elements, cursor, x, y, w, h, gs, fs, label, true);
-                [x, y, w, h]
-            })
-            .collect()
-    }
-}
 
 /// Vanilla `GuiGraphicsExtractor.componentHoverEffect`. `width0` measures
 /// styled runs in gui units, as for chat wrapping.
@@ -2609,72 +2443,17 @@ pub(crate) fn item_tooltip_lines(
 /// A held stack's tooltip, vanilla `ItemStack.getTooltipLines`: what a
 /// container slot and the creative inventory show.
 pub(crate) fn stack_tooltip_lines(
-    data: &azalea_inventory::ItemStackData,
-    registries: &azalea_core::registry_holder::RegistryHolder,
+    data: &pomme_item::ItemStackData,
+    registries: &crate::net::registry_holder::RegistryHolder,
     advanced: bool,
 ) -> Vec<TooltipLine> {
     item_tooltip_lines_with_bindings(
-        &stack_json(data, registries),
+        &crate::net::item_codec::stack_json(data, registries),
         None,
-        Some(super::creative_inventory::total_component_count(data)),
+        Some(data.component_kinds().len()),
         advanced,
         &KeyBindings::default(),
     )
-}
-
-/// The stack in `show_item`'s JSON shape, for [`item_tooltip_lines`].
-/// azalea's serde writes an enchantment as an enum variant, which can't key a
-/// JSON map, so enchantments go in by their registry names.
-// TODO: pomme's item grammar has no JSON output yet, so the rest still goes
-// through azalea's serde shape.
-fn stack_json(
-    data: &azalea_inventory::ItemStackData,
-    registries: &azalea_core::registry_holder::RegistryHolder,
-) -> serde_json::Value {
-    use azalea_inventory::components::{Enchantments, StoredEnchantments};
-    use pomme_registry::DataRegistry;
-
-    let stack = azalea_inventory::ItemStack::Present(data.clone())
-        .with_component::<Enchantments>(None)
-        .with_component::<StoredEnchantments>(None);
-    let mut value = serde_json::to_value(&stack).unwrap_or_default();
-    let names = |levels: &std::collections::HashMap<pomme_registry::data::Enchantment, i32>| {
-        levels
-            .iter()
-            .filter_map(|(enchantment, level)| {
-                let (id, _) = registries
-                    .enchantment
-                    .map
-                    .get_index(enchantment.protocol_id() as usize)?;
-                Some((id.to_string(), serde_json::Value::from(*level)))
-            })
-            .collect::<serde_json::Map<_, _>>()
-    };
-    let enchantments = [
-        (
-            "minecraft:enchantments",
-            data.get_component::<Enchantments>()
-                .map(|e| names(&e.levels)),
-        ),
-        (
-            "minecraft:stored_enchantments",
-            data.get_component::<StoredEnchantments>()
-                .map(|e| names(&e.enchantments)),
-        ),
-    ];
-    if let Some(map) = value.as_object_mut() {
-        let components = map
-            .entry("components")
-            .or_insert_with(|| serde_json::Value::Object(Default::default()));
-        if let Some(components) = components.as_object_mut() {
-            for (key, levels) in enchantments {
-                if let Some(levels) = levels {
-                    components.insert(key.to_owned(), serde_json::Value::Object(levels));
-                }
-            }
-        }
-    }
-    value
 }
 
 /// `component_count` is the stack's components including its item's
@@ -2711,7 +2490,7 @@ fn item_tooltip_lines_with_bindings(
     let rarity = component_value(components, "rarity")
         .and_then(serde_json::Value::as_str)
         .and_then(item_rarity_from_name)
-        .or_else(|| kind.and_then(get_default_component::<Rarity>))
+        .or_else(|| kind.and_then(pomme_item::defaults::component::<Rarity>))
         .unwrap_or(Rarity::Common);
     let rarity = if enchanted {
         match rarity {
@@ -2836,8 +2615,14 @@ fn item_tooltip_lines_with_bindings(
             Some(modifiers) => modifiers,
             None => {
                 defaults = kind
-                    .and_then(get_default_component::<AttributeModifiers>)
-                    .and_then(|modifiers| serde_json::to_value(modifiers).ok())
+                    .and_then(pomme_item::defaults::component::<AttributeModifiers>)
+                    .and_then(|modifiers| {
+                        pomme_item::components::Component::value(
+                            &modifiers,
+                            &pomme_item::hash::Unnamed,
+                        )
+                    })
+                    .map(|modifiers| modifiers.to_json())
                     .unwrap_or_default();
                 &defaults
             }
@@ -2866,7 +2651,7 @@ fn item_tooltip_lines_with_bindings(
             .and_then(serde_json::Value::as_i64)
             .map(|value| value as i32)
             .or_else(|| {
-                kind.and_then(get_default_component::<MaxDamage>)
+                kind.and_then(pomme_item::defaults::component::<MaxDamage>)
                     .map(|value| value.amount)
             })
             .unwrap_or(0);
@@ -2922,11 +2707,6 @@ fn attribute_tooltip_lines(
 ) -> Vec<TooltipLine> {
     use crate::attribute::AttributeKind;
 
-    /// `EquipmentSlotGroup`, in order.
-    const SLOT_GROUPS: [&str; 11] = [
-        "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body",
-        "saddle",
-    ];
     let colored = |component: &Component, rgb| colored_tooltip_lines(component, rgb, bindings);
     let path = |value: Option<&serde_json::Value>| {
         let id = value
@@ -2935,7 +2715,8 @@ fn attribute_tooltip_lines(
         id.split(':').next_back().unwrap_or(id).to_owned()
     };
     let mut lines = Vec::new();
-    for group in SLOT_GROUPS {
+    for group in pomme_item::components::EquipmentSlotGroup::ALL {
+        let group = group.name();
         let mut first = true;
         for entry in modifiers {
             if entry
@@ -2946,23 +2727,13 @@ fn attribute_tooltip_lines(
             {
                 continue;
             }
-            // `display` is the codec's `{type, value}`, azalea's
-            // `{"override": {text}}`, or a bare type name.
-            let (display_type, override_text) = match entry.get("display") {
-                Some(serde_json::Value::String(kind)) => (kind.as_str(), None),
-                Some(serde_json::Value::Object(display)) => {
-                    match display.get("type").and_then(serde_json::Value::as_str) {
-                        Some(kind) => (kind, display.get("value")),
-                        None => display
-                            .iter()
-                            .next()
-                            .map_or(("default", None), |(kind, value)| {
-                                (kind.as_str(), value.get("text"))
-                            }),
-                    }
-                }
-                _ => ("default", None),
-            };
+            // `Display.CODEC`: `{type, value}`, left out for the default.
+            let display = entry.get("display");
+            let display_type = display
+                .and_then(|display| display.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("default");
+            let override_text = display.and_then(|display| display.get("value"));
             if display_type == "hidden" {
                 continue;
             }
@@ -5088,44 +4859,20 @@ mod tests {
     }
 
     #[test]
-    fn a_modifiers_override_text_replaces_its_line_in_either_shape() {
-        use azalea_inventory::components::{
-            AttributeModifier, AttributeModifierDisplay, AttributeModifiersEntry,
-            EquipmentSlotGroup,
-        };
-        let entry = AttributeModifiersEntry {
-            kind: pomme_registry::builtin::Attribute::Armor,
-            modifier: AttributeModifier {
-                id: "minecraft:a".into(),
-                amount: 1.0,
-                operation:
-                    azalea_core::attribute_modifier_operation::AttributeModifierOperation::AddValue,
-            },
-            slot: EquipmentSlotGroup::Chest,
-            display: AttributeModifierDisplay::Override {
-                text: "Sturdy".into(),
-            },
-        };
-        let azalea = serde_json::to_value(AttributeModifiers {
-            modifiers: vec![entry],
-        })
-        .unwrap();
-        let codec = serde_json::json!([{
-            "type": "minecraft:armor", "id": "minecraft:a", "amount": 1.0,
-            "operation": "add_value", "slot": "chest",
-            "display": {"type": "override", "value": "Sturdy"}
-        }]);
-        for modifiers in [azalea, codec] {
-            let lines = item_tooltip_lines(
-                &serde_json::json!({
-                    "id": "minecraft:stick",
-                    "components": {"minecraft:attribute_modifiers": modifiers}
-                }),
-                None,
-                false,
-            );
-            assert_eq!(line_text(&lines.last().unwrap().spans), "Sturdy");
-        }
+    fn a_modifiers_override_text_replaces_its_line() {
+        let lines = item_tooltip_lines(
+            &serde_json::json!({
+                "id": "minecraft:stick",
+                "components": {"minecraft:attribute_modifiers": [{
+                    "type": "minecraft:armor", "id": "minecraft:a", "amount": 1.0,
+                    "operation": "add_value", "slot": "chest",
+                    "display": {"type": "override", "value": "Sturdy"}
+                }]}
+            }),
+            None,
+            false,
+        );
+        assert_eq!(line_text(&lines.last().unwrap().spans), "Sturdy");
     }
 
     #[test]

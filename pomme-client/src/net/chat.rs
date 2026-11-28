@@ -1,6 +1,5 @@
-//! Pomme-owned game-chat encoding and decoding. Inbound frames arrive after
-//! version translation and before azalea's typed decode, whose 26.2 component
-//! decoder drops hover events.
+//! Game-chat encoding and decoding. Inbound frames arrive after version
+//! translation.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Cursor;
@@ -270,8 +269,7 @@ pub fn encode_outbound_custom_click_action(
 }
 
 /// Returns `None` when this is not a chat packet. Chat packets are always
-/// consumed, malformed ones included, so a bad payload never falls through to
-/// azalea's lossy component decoder.
+/// consumed, malformed ones included.
 pub fn handle_raw_chat_packet(
     raw: &[u8],
     event_tx: &Sender<NetworkEvent>,
@@ -653,13 +651,14 @@ fn read_filter_mask(raw: &[u8], pos: &mut usize) -> Result<FilterMask, String> {
     match read_varint_req(raw, pos, "player_chat.filter_mask.type")? {
         0 => Ok(FilterMask::PassThrough),
         1 => Ok(FilterMask::FullyFiltered),
+        // FilterMask.java: `ByteBufCodecs.BIT_SET`.
         2 => {
-            let count = read_varint_req(raw, pos, "player_chat.filter_mask.longs")?;
-            let mut longs = Vec::new();
-            for _ in 0..count {
-                longs.push(read_i64(raw, pos, "player_chat.filter_mask.long")? as u64);
-            }
-            Ok(FilterMask::Partial(longs))
+            let mut r = pomme_protocol::codec::Reader::new(&raw[*pos..]);
+            let bits = r
+                .bit_set()
+                .map_err(|e| format!("player_chat.filter_mask.bits: {e:?}"))?;
+            *pos += r.pos();
+            Ok(FilterMask::Partial(bits))
         }
         value => Err(format!("unknown player_chat filter mask type {value}")),
     }
@@ -1093,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn system_chat_decodes_hover_before_azalea() {
+    fn system_chat_decodes_hover() {
         let mut root = text_component("Click me");
         root.insert("hover_event", show_text_hover("Tooltip"));
         let mut raw = Vec::new();
@@ -1411,7 +1410,7 @@ mod tests {
             &update,
         );
 
-        for protocol in [763, 765, 766, 769, 770, 776] {
+        for protocol in [763, 765, 766, 769, 770, 776, 777] {
             let frames = if protocol == pomme_protocol::version::NATIVE.protocol {
                 vec![native.clone()]
             } else {
@@ -1701,5 +1700,16 @@ mod tests {
         let decoded = simdnbt::owned::read_tag(&mut cursor).unwrap();
         assert_eq!(decoded, payload);
         assert_eq!(pos, frame.len());
+    }
+
+    /// A partial mask is a bit set's little-endian bytes behind their count.
+    #[test]
+    fn reads_a_partial_filter_mask_as_a_bit_set() {
+        let raw = [2, 2, 0b101, 0x80, 0xFF];
+        let mut pos = 0;
+        let Ok(FilterMask::Partial(bits)) = read_filter_mask(&raw, &mut pos) else {
+            panic!("a partial mask");
+        };
+        assert_eq!((bits, pos), (vec![0x8005], 4));
     }
 }

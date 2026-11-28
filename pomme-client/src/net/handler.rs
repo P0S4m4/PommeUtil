@@ -1,4 +1,3 @@
-use azalea_core::registry_holder::RegistryHolder;
 use crossbeam_channel::{Sender, TrySendError};
 use pomme_protocol::codec::{DecodeResult, Reader};
 use pomme_registry::builtin::EntityKind;
@@ -7,6 +6,7 @@ use super::NetworkEvent;
 use super::commands::SharedCommandTree;
 use super::sender::PacketSender;
 use crate::net::chunk_batch::ChunkBatchSizeCalculator;
+use crate::net::registry_holder::RegistryHolder;
 use crate::renderer::pipelines::entity_renderer::{
     CAT_VARIANT_ORDER, CHICKEN_VARIANT_ORDER, COW_VARIANT_ORDER, WOLF_VARIANT_ORDER,
 };
@@ -76,13 +76,12 @@ pub(super) fn variant_index(
     let order_pos = |name: &str| order.iter().position(|p| *p == name).map(|i| i as u32);
     let fallback = order_pos(default).unwrap_or(0);
     // Position == protocol id only holds while every entry carries NBT
-    // (azalea shift_removes NBT-less ones). Entries the server skips for a
+    // (the holder takes NBT-less ones out). Entries the server skips for a
     // pack pomme claimed are filled in first (`net::known_packs`).
-    let Some((ident, nbt)) = registry_holder
-        .extra
-        .get(&pomme_registry::identifier::Identifier::new(registry))
-        .and_then(|r| r.map.get_index(protocol_id as usize))
-    else {
+    let Some((ident, nbt)) = registry_holder.entry(
+        &pomme_registry::identifier::Identifier::new(registry),
+        protocol_id,
+    ) else {
         return fallback;
     };
     if let Some(asset) = nbt.string("asset_id").map(|s| s.to_str())
@@ -102,8 +101,8 @@ pub(super) fn variant_index(
     order_pos(ident.path()).unwrap_or(fallback)
 }
 
-/// Consume packets that azalea's 26.2 codecs cannot represent correctly
-/// before the typed decode runs. Returns whether the packet was consumed.
+/// Hands a native-layout game frame to the reader that owns its packet.
+/// Returns whether one took it.
 pub fn handle_raw_game_packet(
     raw: &[u8],
     block_state_table: BlockStateTable,
@@ -231,7 +230,7 @@ pub(crate) fn decode_raw_game_packet(
         claimed(
             "resource_pack",
             super::resource_pack_wire::handle_raw_resource_pack_packet(
-                packet_id, payload, sender, event_tx,
+                packet_id, payload, event_tx,
             ),
         )
     })
@@ -250,6 +249,12 @@ pub(crate) fn decode_raw_game_packet(
                 shared_tree,
                 event_tx,
             ),
+        )
+    })
+    .or_else(|| {
+        claimed(
+            "border",
+            super::border_wire::handle_raw_border_packet(packet_id, payload, event_tx),
         )
     })
     .or_else(|| ignored(packet_id).then_some(("ignored", Ok(()))))
@@ -321,7 +326,6 @@ const IGNORED_PACKETS: &[&str] = &[
     "debug_sample",
     "game_rule_values",
     "game_test_highlight_pos",
-    "initialize_border",
     "low_disk_space_warning",
     "map_item_data",
     "merchant_offers",
@@ -335,11 +339,6 @@ const IGNORED_PACKETS: &[&str] = &[
     "projectile_power",
     "select_advancements_tab",
     "server_data",
-    "set_border_center",
-    "set_border_lerp_size",
-    "set_border_size",
-    "set_border_warning_delay",
-    "set_border_warning_distance",
     "set_default_spawn_position",
     "set_entity_link",
     "store_cookie",
@@ -383,10 +382,8 @@ pub(crate) fn handle_raw_for_test(
 }
 
 /// Vanilla 26.2 `ClientboundExplodePacket` starts with the center, radius,
-/// block count and optional player knockback. azalea's typed codec misreads
-/// the particle tail (see
-/// `azalea_compat::azalea_explode_still_misdecodes_native_particles`),
-/// so the knockback prefix is read here and the frame consumed.
+/// block count and optional player knockback: that prefix is read here and
+/// the rest of the frame consumed.
 fn handle_raw_explode(r: &mut Reader, event_tx: &Sender<NetworkEvent>) -> DecodeResult<()> {
     // TODO: vanilla `handleExplosion` also plays the explosion sound and
     // spawns its particles from the center and the payload tail.
@@ -403,7 +400,7 @@ fn handle_raw_explode(r: &mut Reader, event_tx: &Sender<NetworkEvent>) -> Decode
 
 /// The native version whose explode layout [`handle_raw_explode`] reads.
 #[cfg(test)]
-const RAW_EXPLODE_LAYOUT: (&str, i32) = ("26.2", 776);
+const RAW_EXPLODE_LAYOUT: (&str, i32) = ("26.3", 777);
 
 fn explode_packet_id() -> u32 {
     use pomme_protocol::{Direction, PacketTable, Phase};
@@ -416,9 +413,15 @@ fn explode_packet_id() -> u32 {
     })
 }
 
-/// The wire layout of vanilla `ClientboundLevelParticlesPacket.write`, up to
-/// the particle type id.
+/// `ClientboundLevelParticlesPacket.STREAM_CODEC` (:24): the particle with
+/// its options, the two flags, the position, the spread, a speed per axis,
+/// the count and how the client randomizes them.
+// TODO: only the x speed is used and the randomization type is read past;
+// 26.3 gives each axis its own speed and has two other randomizations.
 fn parse_level_particles(r: &mut Reader) -> DecodeResult<Option<NetworkEvent>> {
+    let particle_at = r.pos();
+    pomme_protocol::item::ItemCodec::native().skip(r, &pomme_protocol::item::PARTICLE)?;
+    let type_id = Reader::new(r.since(particle_at)).varint()?;
     let override_limiter = r.bool()?;
     let _always_show = r.bool()?;
     let pos = r.vec3()?;
@@ -426,18 +429,10 @@ fn parse_level_particles(r: &mut Reader) -> DecodeResult<Option<NetworkEvent>> {
     let y_dist = r.f32()?;
     let z_dist = r.f32()?;
     let max_speed = r.f32()?;
-    // Signed on the wire; Java's `i < count` loop no-ops on negative counts.
-    let count = r.i32()?.max(0) as u32;
-    let type_id = r.varint()?;
-    // Particle ids shift between versions; translate into the native id
-    // space (`ServerParticleKind`'s) when speaking an older protocol.
-    let type_id = match super::translate::active() {
-        Some(t) => match t.remap_particle(type_id) {
-            Some(id) => id,
-            None => return Ok(None),
-        },
-        None => type_id,
-    };
+    let _y_max_speed = r.f32()?;
+    let _z_max_speed = r.f32()?;
+    let count = r.varint()?;
+    let _randomization = r.varint()?;
     let Some(kind) = crate::particle::ServerParticleKind::from_id(type_id) else {
         return Ok(None);
     };
@@ -453,8 +448,7 @@ fn parse_level_particles(r: &mut Reader) -> DecodeResult<Option<NetworkEvent>> {
     }))
 }
 
-/// `ClientboundLevelParticles`' packet id from the vanilla-derived table
-/// (cross-checked against azalea's dispatch table in `azalea_compat`).
+/// `ClientboundLevelParticles`' packet id from the vanilla-derived table.
 fn level_particles_packet_id() -> u32 {
     use pomme_protocol::{Direction, PacketTable, Phase};
 
@@ -698,7 +692,7 @@ mod tests {
     fn raw_native_explosion_recovers_knockback_without_decoding_trailing_payload() {
         let expected = glam::DVec3::new(-0.3125, 0.4375, 0.0625);
         let mut raw = explosion_prefix(Some(expected));
-        // A tail azalea can't decode must not cost the knockback.
+        // A tail that can't be decoded must not cost the knockback.
         raw.extend_from_slice(&[0xff, 0x80]);
 
         let (tx, rx) = crossbeam_channel::bounded(1);

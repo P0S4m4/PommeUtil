@@ -259,11 +259,28 @@ mod tests {
         }
     }
 
+    /// The whole native table is the game's own: every phase's packets in the
+    /// id order its protocols list them (`CodecOracle.phase`).
+    #[test]
+    fn native_table_matches_the_game() {
+        use crate::vanilla_fixtures::{packet_names, protocol};
+
+        let t = PacketTable::native();
+        assert_eq!(t.version().protocol, protocol());
+        let phases = ["handshake", "status", "login", "configuration", "game"];
+        for (phase, key) in PHASES.into_iter().zip(phases) {
+            for (dir, flow) in DIRECTIONS.into_iter().zip(["serverbound", "clientbound"]) {
+                let ours: Vec<_> = names(t, phase, dir).map(|(_, name)| name).collect();
+                assert_eq!(ours, packet_names(key, flow), "{key} {flow}");
+            }
+        }
+    }
+
     /// Registration-order anchors, spot-checked by hand against
     /// `reference/26.2/decompiled/.../GameProtocols.java`.
     #[test]
     fn anchors_26_2() {
-        let t = PacketTable::native();
+        let t = PacketTable::for_protocol(776).unwrap();
         assert_eq!(t.version().protocol, 776);
         assert_eq!(t.id(Phase::Game, Direction::Serverbound, "attack"), Some(1));
         assert_eq!(
@@ -452,9 +469,15 @@ mod tests {
             ("player_info_remove", 69),
             ("player_info_update", 70),
             ("player_position", 72),
+            ("initialize_border", 43),
             ("player_rotation", 73),
             ("reset_score", 79),
             ("respawn", 82),
+            ("set_border_center", 88),
+            ("set_border_lerp_size", 89),
+            ("set_border_size", 90),
+            ("set_border_warning_delay", 91),
+            ("set_border_warning_distance", 92),
             ("set_display_objective", 98),
             ("set_objective", 106),
             ("set_score", 110),
@@ -596,7 +619,7 @@ mod tests {
     #[test]
     fn anchors_26_3() {
         let t = PacketTable::for_protocol(777).unwrap();
-        let native = PacketTable::native();
+        let older = PacketTable::for_protocol(776).unwrap();
         assert_eq!(t.version().protocol, 777);
         assert_eq!(t.version().name, "26.3");
         let cb = |name| t.id(Phase::Game, Direction::Clientbound, name);
@@ -640,7 +663,7 @@ mod tests {
                     }
                     _ => (Some, 0),
                 };
-                let end = assert_shifted(native, t, phase, dir, shift) + net_added;
+                let end = assert_shifted(older, t, phase, dir, shift) + net_added;
                 assert_eq!(t.name_of(phase, dir, end), None, "{phase:?} {dir:?}");
             }
         }
@@ -674,11 +697,19 @@ mod tests {
         );
         assert_eq!(
             t.id(Phase::Game, Direction::Clientbound, "login"),
-            PacketTable::native().id(Phase::Game, Direction::Clientbound, "login")
+            PacketTable::for_protocol(776).unwrap().id(
+                Phase::Game,
+                Direction::Clientbound,
+                "login"
+            )
         );
         assert_eq!(
             t.id(Phase::Game, Direction::Clientbound, "set_player_team"),
-            PacketTable::native().id(Phase::Game, Direction::Clientbound, "set_player_team")
+            PacketTable::for_protocol(776).unwrap().id(
+                Phase::Game,
+                Direction::Clientbound,
+                "set_player_team"
+            )
         );
     }
 
@@ -1413,7 +1444,7 @@ mod tests {
     /// that changes these means the game version moved.
     #[test]
     fn counts_26_2() {
-        let t = PacketTable::native();
+        let t = PacketTable::for_protocol(776).unwrap();
         let count = |phase, dir| names(t, phase, dir).count();
         use Direction::{Clientbound, Serverbound};
         assert_eq!(count(Phase::Handshake, Serverbound), 1);

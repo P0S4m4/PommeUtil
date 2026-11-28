@@ -1,9 +1,8 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use azalea_inventory::ItemStack;
-use azalea_inventory::components::{DataComponentTrait, DyedColor, EquipmentSlot, Equippable};
+use pomme_item::ItemStack;
+use pomme_item::components::{DyedColor, EquipmentSlot, Equippable};
 use pomme_registry::builtin::EntityKind;
 use serde::Deserialize;
 
@@ -64,23 +63,9 @@ pub struct ArmorRenderInfo {
     pub dyed_color: Option<u32>,
 }
 
-fn effective_item_component<'a, T: DataComponentTrait>(item: &'a ItemStack) -> Option<Cow<'a, T>> {
-    // Azalea's `get_component` currently falls back to the item default when
-    // the patch entry is an explicit removal (`kind -> None`). Vanilla's
-    // PatchedDataComponentMap keeps that state distinct from an absent patch.
-    if item
-        .component_patch()
-        .iter()
-        .any(|(kind, value)| kind == T::KIND && value.is_none())
-    {
-        return None;
-    }
-    item.get_component::<T>()
-}
-
 pub fn armor_render_info(item: Option<&ItemStack>, slot: EquipmentSlot) -> Option<ArmorRenderInfo> {
     let item = item?;
-    if effective_item_component::<Equippable>(item)?.slot != slot {
+    if item.component::<Equippable>()?.slot != slot {
         return None;
     }
     equipment_render_info(item)
@@ -89,10 +74,11 @@ pub fn armor_render_info(item: Option<&ItemStack>, slot: EquipmentSlot) -> Optio
 /// The stack's equipment asset and dye, whatever its `Equippable` slot
 /// (vanilla `LlamaDecorLayer` checks only `assetId().isPresent()`).
 pub fn equipment_render_info(item: &ItemStack) -> Option<ArmorRenderInfo> {
-    let equippable = effective_item_component::<Equippable>(item)?;
+    let equippable = item.component::<Equippable>()?;
     let asset_id = equippable.asset_id.as_ref()?.to_string().into();
-    let dyed_color =
-        effective_item_component::<DyedColor>(item).map(|color| color.rgb as u32 & 0x00ff_ffff);
+    let dyed_color = item
+        .component::<DyedColor>()
+        .map(|color| color.rgb as u32 & 0x00ff_ffff);
     Some(ArmorRenderInfo {
         asset_id,
         dyed_color,
@@ -141,7 +127,7 @@ pub struct EntityRenderInfo {
     /// Indexed like [`ARMOR_SLOTS`].
     pub armor: [Option<ArmorRenderInfo>; 4],
     /// Vanilla `ArmedEntityRenderState`'s right then left hand items.
-    pub held_items: [Option<(String, azalea_inventory::ItemStackData)>; 2],
+    pub held_items: [Option<(String, pomme_item::ItemStackData)>; 2],
     pub variant_index: u32,
     pub overlay_tints: [Option<[f32; 4]>; MAX_OVERLAYS],
     /// Per-slot overlay texture variant (villager type/profession/level).
@@ -205,6 +191,10 @@ pub struct EntityRenderInfo {
     pub copper_golem: entity_model::CopperGolemAnims,
     /// Llama carpet or trader decor.
     pub llama_decor: Option<LlamaDecor>,
+    /// Vanilla `HappyGhastRenderer`'s `SimpleEquipmentLayer`: the body
+    /// item's `happy_ghast_body` layers on the harness model.
+    pub happy_ghast_harness: Option<ArmorRenderInfo>,
+    pub happy_ghast: entity_model::HappyGhastAnims,
     pub bee: entity_model::BeeAnims,
     pub fox: entity_model::FoxAnims,
     /// Axolotl animator factors and baby animation clocks.
@@ -212,10 +202,15 @@ pub struct EntityRenderInfo {
     pub panda: entity_model::PandaAnims,
     pub armadillo: entity_model::ArmadilloAnims,
     pub goat: entity_model::GoatAnims,
+    pub ender_dragon: entity_model::EnderDragonAnims,
+    pub wither: entity_model::WitherAnims,
     pub parrot: entity_model::ParrotAnims,
     /// `DolphinRenderState.isMoving`.
     pub dolphin_moving: bool,
     pub turtle: entity_model::TurtleAnims,
+    /// `ArrowRenderState.shake`: the landing quiver's remaining ticks.
+    pub arrow_shake: f32,
+    pub armor_stand: entity_model::ArmorStandPose,
     /// Iron golem countdowns; the punch one is partial-tick adjusted.
     pub golem_attack_ticks: f32,
     pub golem_offer_flower_ticks: u32,
@@ -228,8 +223,8 @@ pub struct EntityRenderInfo {
     pub age_in_ticks: f32,
     /// Arm-swing progress 0..1; drives the zombie attack swing.
     pub attack_time: f32,
-    /// Skip frustum/distance culling (the 3rd-person self entity, which sits at
-    /// the camera and must never blink out).
+    /// Skip frustum/distance culling: the 3rd-person self entity, which sits at
+    /// the camera and must never blink out, and the dragon.
     pub skip_cull: bool,
     pub shadow: super::entity_shadow::ShadowCaster,
     /// The glowing outline's colour (vanilla `EntityRenderState.outlineColor`),
@@ -301,15 +296,21 @@ impl Default for EntityRenderInfo {
             allay: entity_model::AllayAnims::default(),
             copper_golem: entity_model::CopperGolemAnims::default(),
             llama_decor: None,
+            happy_ghast_harness: None,
+            happy_ghast: entity_model::HappyGhastAnims::default(),
             bee: entity_model::BeeAnims::default(),
             fox: entity_model::FoxAnims::default(),
             axolotl: entity_model::AxolotlAnims::default(),
             panda: entity_model::PandaAnims::default(),
             armadillo: entity_model::ArmadilloAnims::default(),
             goat: entity_model::GoatAnims::default(),
+            ender_dragon: entity_model::EnderDragonAnims::default(),
+            wither: entity_model::WitherAnims::default(),
             parrot: entity_model::ParrotAnims::default(),
             dolphin_moving: false,
             turtle: entity_model::TurtleAnims::default(),
+            arrow_shake: 0.0,
+            armor_stand: Default::default(),
             golem_attack_ticks: 0.0,
             golem_offer_flower_ticks: 0,
             base_tint: WHITE_TINT,
@@ -446,6 +447,7 @@ struct ArmorAssetDef {
     humanoid: Vec<ArmorLayerDef>,
     leggings: Vec<ArmorLayerDef>,
     llama_body: Vec<ArmorLayerDef>,
+    happy_ghast_body: Vec<ArmorLayerDef>,
 }
 
 struct ArmorTextureLayer {
@@ -488,6 +490,7 @@ struct ArmorAsset {
     humanoid: Vec<ArmorTextureLayer>,
     leggings: Vec<ArmorTextureLayer>,
     llama_body: Vec<ArmorTextureLayer>,
+    happy_ghast_body: Vec<ArmorTextureLayer>,
 }
 
 struct ArmorMesh {
@@ -499,9 +502,13 @@ struct ArmorMeshes {
     humanoid: [ArmorMesh; 4],
     husk: [ArmorMesh; 4],
     zombie_villager: [ArmorMesh; 4],
+    armor_stand: [ArmorMesh; 4],
+    small_armor_stand: [ArmorMesh; 4],
     /// `LLAMA_DECOR` chestless and chested; the baby never shows a chest.
     llama_decor: [ArmorMesh; 2],
     baby_llama_decor: ArmorMesh,
+    /// `HAPPY_GHAST_HARNESS` adult and baby.
+    happy_ghast_harness: [ArmorMesh; 2],
 }
 
 impl MobEntry {
@@ -721,12 +728,18 @@ fn load_armor_asset_defs(resources: &dyn ResourceManager) -> HashMap<String, Arm
             let humanoid = layers("humanoid");
             let leggings = layers("humanoid_leggings");
             let llama_body = layers("llama_body");
-            (!humanoid.is_empty() || !leggings.is_empty() || !llama_body.is_empty()).then_some((
+            let happy_ghast_body = layers("happy_ghast_body");
+            (!humanoid.is_empty()
+                || !leggings.is_empty()
+                || !llama_body.is_empty()
+                || !happy_ghast_body.is_empty())
+            .then_some((
                 id,
                 ArmorAssetDef {
                     humanoid,
                     leggings,
                     llama_body,
+                    happy_ghast_body,
                 },
             ))
         })
@@ -782,6 +795,7 @@ fn load_armor_assets(
                     humanoid: def.humanoid.into_iter().map(build).collect(),
                     leggings: def.leggings.into_iter().map(build).collect(),
                     llama_body: def.llama_body.into_iter().map(build).collect(),
+                    happy_ghast_body: def.happy_ghast_body.into_iter().map(build).collect(),
                 },
             )
         })
@@ -809,9 +823,14 @@ fn build_armor_meshes(device: &rhi::backend::Device) -> ArmorMeshes {
         humanoid: bake(entity_model::bake_humanoid_armor_model),
         husk: bake(entity_model::bake_husk_armor_model),
         zombie_villager: bake(entity_model::bake_zombie_villager_armor_model),
+        armor_stand: bake(entity_model::bake_armor_stand_armor_model),
+        small_armor_stand: bake(entity_model::bake_small_armor_stand_armor_model),
         llama_decor: [false, true]
             .map(|chest| build_armor_mesh(device, entity_model::bake_llama_decor_model(chest))),
         baby_llama_decor: build_armor_mesh(device, entity_model::bake_baby_llama_decor_model()),
+        happy_ghast_harness: [false, true].map(|baby| {
+            build_armor_mesh(device, entity_model::bake_happy_ghast_harness_model(baby))
+        }),
     }
 }
 
@@ -822,6 +841,7 @@ fn destroy_armor_assets(device: &rhi::backend::Device, assets: &mut HashMap<Stri
             .into_iter()
             .chain(asset.leggings)
             .chain(asset.llama_body)
+            .chain(asset.happy_ghast_body)
     }) {
         layer.texture.destroy(device);
         layer.set.destroy(device);
@@ -831,12 +851,18 @@ fn destroy_armor_assets(device: &rhi::backend::Device, assets: &mut HashMap<Stri
 impl ArmorMeshes {
     // TODO: the other vanilla `HumanoidArmorLayer` wearers once pomme renders
     // them: wither skeleton (1.2 scale), parched, piglin / piglin brute /
-    // zombified piglin (`PiglinModel.createArmorMeshSet`), giant, armor stand.
-    fn for_entity(&self, kind: EntityKind, slot: usize) -> Option<&ArmorMesh> {
+    // zombified piglin (`PiglinModel.createArmorMeshSet`), giant.
+    fn for_entity(&self, kind: EntityKind, is_baby: bool, slot: usize) -> Option<&ArmorMesh> {
         if slot >= 4 {
             return None;
         }
         match kind {
+            EntityKind::ArmorStand if is_baby => Some(&self.small_armor_stand[slot]),
+            EntityKind::ArmorStand => Some(&self.armor_stand[slot]),
+            // TODO: baby armor (vanilla `HUMANOID_BABY` layer type +
+            // `HumanoidModel.createBabyArmorMeshSet`) needs anisotropic
+            // `CubeDeformation`, which pomme's model format lacks.
+            _ if is_baby => None,
             EntityKind::ZombieVillager => Some(&self.zombie_villager[slot]),
             EntityKind::Husk => Some(&self.husk[slot]),
             EntityKind::Player
@@ -945,6 +971,10 @@ enum AnimationType {
     Panda,
     Armadillo,
     Goat,
+    EnderDragon,
+    Wither,
+    /// Ghast and happy ghast tentacles, plus the happy ghast's harness poses.
+    Ghast,
     Bee,
     Parrot,
     Dolphin,
@@ -954,6 +984,10 @@ enum AnimationType {
     Golem,
     /// Paddles (`AbstractBoatModel.setupAnim`).
     Boat,
+    /// The landing quiver (`ArrowModel.setupAnim`).
+    Arrow,
+    /// The synced poses (`ArmorStandModel.setupAnim`).
+    ArmorStand,
     /// No part animation (slime — size/squish live in the body transform).
     Static,
 }
@@ -1236,6 +1270,11 @@ fn mob_definitions() -> Vec<MobDef> {
     const ARMADILLO_BABY_TEX: &[&[ResourceId]] = tex_table!("armadillo" => "armadillo_baby");
     const GOAT_TEX: &[&[ResourceId]] = tex_table!("goat" => "goat");
     const GOAT_BABY_TEX: &[&[ResourceId]] = tex_table!("goat" => "goat_baby");
+    // Indexed by `GhastRenderState.isCharging`.
+    const GHAST_TEX: &[&[ResourceId]] = tex_table!("ghast" => "ghast", "ghast_shooting");
+    const HAPPY_GHAST_TEX: &[&[ResourceId]] = tex_table!("ghast" => "happy_ghast");
+    const HAPPY_GHAST_BABY_TEX: &[&[ResourceId]] = tex_table!("ghast" => "happy_ghast_baby");
+    const HAPPY_GHAST_ROPES_TEX: &[&[ResourceId]] = tex_table!("ghast" => "happy_ghast_ropes");
     // Indexed by `Llama.Variant` id.
     const LLAMA_TEX: &[&[ResourceId]] =
         tex_table!("llama" => "llama_creamy", "llama_white", "llama_brown", "llama_gray");
@@ -1268,8 +1307,13 @@ fn mob_definitions() -> Vec<MobDef> {
     const BOGGED_OVERLAY_TEX: &[&[ResourceId]] = tex_table!("skeleton" => "bogged_overlay");
     const CREEPER_TEX: &[&[ResourceId]] = tex_table!("creeper" => "creeper");
     const CREEPER_ARMOR_TEX: &[&[ResourceId]] = tex_table!("creeper" => "creeper_armor");
+    // Indexed by whether the invulnerable texture shows.
+    const WITHER_TEX: &[&[ResourceId]] = tex_table!("wither" => "wither", "wither_invulnerable");
+    const WITHER_ARMOR_TEX: &[&[ResourceId]] = tex_table!("wither" => "wither_armor");
     const SPIDER_TEX: &[&[ResourceId]] = tex_table!("spider" => "spider");
     const SPIDER_EYES_TEX: &[&[ResourceId]] = tex_table!("spider" => "spider_eyes");
+    const DRAGON_TEX: &[&[ResourceId]] = tex_table!("enderdragon" => "dragon");
+    const DRAGON_EYES_TEX: &[&[ResourceId]] = tex_table!("enderdragon" => "dragon_eyes");
     const ENDERMAN_TEX: &[&[ResourceId]] = tex_table!("enderman" => "enderman");
     const ENDERMAN_EYES_TEX: &[&[ResourceId]] = tex_table!("enderman" => "enderman_eyes");
     const SLIME_TEX: &[&[ResourceId]] = tex_table!("slime" => "slime");
@@ -1308,6 +1352,30 @@ fn mob_definitions() -> Vec<MobDef> {
         VariantDef {
             overlay_kind: OverlayKind::BodyTranslucent,
             ..opaque(model, tex_variants, tex_size)
+        }
+    }
+
+    // Vanilla `RenderTypes.eyes`: an `EyesLayer`, or the dragon's eyes.
+    fn eyes(
+        model: BakedEntityModel,
+        tex_variants: &'static [&'static [ResourceId]],
+        tex_size: u32,
+    ) -> VariantDef {
+        VariantDef {
+            overlay_kind: OverlayKind::EyesTranslucent,
+            ..opaque(model, tex_variants, tex_size)
+        }
+    }
+
+    // Vanilla `EnergySwirlLayer`: the charged creeper's and the powered
+    // wither's armor.
+    fn swirl(
+        model: BakedEntityModel,
+        tex_variants: &'static [&'static [ResourceId]],
+    ) -> VariantDef {
+        VariantDef {
+            overlay_kind: OverlayKind::SwirlAdditive,
+            ..opaque(model, tex_variants, 64)
         }
     }
 
@@ -1369,6 +1437,14 @@ fn mob_definitions() -> Vec<MobDef> {
         baby_overlays: vec![],
     };
 
+    let happy_ghast_ropes = |baby| {
+        opaque(
+            entity_model::bake_happy_ghast_ropes_model(baby),
+            HAPPY_GHAST_ROPES_TEX,
+            64,
+        )
+    };
+
     let mut defs = vec![
         llama(EntityKind::Llama),
         llama(EntityKind::TraderLlama),
@@ -1414,6 +1490,49 @@ fn mob_definitions() -> Vec<MobDef> {
                 64,
             )),
             adult_overlays: vec![],
+            baby_overlays: vec![],
+        },
+        MobDef {
+            kind: EntityKind::Ghast,
+            anim: AnimationType::Ghast,
+            adult: vec![opaque(entity_model::bake_ghast_model(), GHAST_TEX, 64)],
+            baby: None,
+            adult_overlays: vec![],
+            baby_overlays: vec![],
+        },
+        // Vanilla `HappyGhastRenderer`. Slot 0 is `RopesLayer`; the harness
+        // draws in the equipment pass (`EntityRenderInfo::happy_ghast_harness`).
+        MobDef {
+            kind: EntityKind::HappyGhast,
+            anim: AnimationType::Ghast,
+            adult: vec![opaque(
+                entity_model::bake_happy_ghast_model(),
+                HAPPY_GHAST_TEX,
+                64,
+            )],
+            baby: Some(opaque(
+                entity_model::bake_baby_happy_ghast_model(),
+                HAPPY_GHAST_BABY_TEX,
+                64,
+            )),
+            adult_overlays: vec![happy_ghast_ropes(false)],
+            baby_overlays: vec![happy_ghast_ropes(true)],
+        },
+        // Vanilla `EnderDragonRenderer`: the body, then its eyes.
+        MobDef {
+            kind: EntityKind::EnderDragon,
+            anim: AnimationType::EnderDragon,
+            adult: vec![opaque(
+                entity_model::bake_ender_dragon_model(),
+                DRAGON_TEX,
+                256,
+            )],
+            baby: None,
+            adult_overlays: vec![eyes(
+                entity_model::bake_ender_dragon_model(),
+                DRAGON_EYES_TEX,
+                256,
+            )],
             baby_overlays: vec![],
         },
         MobDef {
@@ -1746,13 +1865,19 @@ fn mob_definitions() -> Vec<MobDef> {
             baby: None,
             // Slot 0: charged-creeper energy swirl (additive, scrolling), shown only
             // when `powered` (gated via overlay_tints in entity_extras).
-            adult_overlays: vec![VariantDef {
-                model: entity_model::bake_creeper_model(),
-                tex_variants: CREEPER_ARMOR_TEX,
-                tex_size: 64,
-                overlay_kind: OverlayKind::SwirlAdditive,
-                invisible_outline: false,
-            }],
+            adult_overlays: vec![swirl(entity_model::bake_creeper_model(), CREEPER_ARMOR_TEX)],
+            baby_overlays: vec![],
+        },
+        // Slot 0: `WitherArmorLayer`, shown while powered.
+        MobDef {
+            kind: EntityKind::Wither,
+            anim: AnimationType::Wither,
+            adult: vec![opaque(entity_model::bake_wither_model(), WITHER_TEX, 64)],
+            baby: None,
+            adult_overlays: vec![swirl(
+                entity_model::bake_wither_armor_model(),
+                WITHER_ARMOR_TEX,
+            )],
             baby_overlays: vec![],
         },
         MobDef {
@@ -1787,13 +1912,7 @@ fn mob_definitions() -> Vec<MobDef> {
             adult: vec![opaque(entity_model::bake_spider_model(), SPIDER_TEX, 64)],
             baby: None,
             // Slot 0: glowing eyes (translucent, full-bright), always visible.
-            adult_overlays: vec![VariantDef {
-                model: entity_model::bake_spider_model(),
-                tex_variants: SPIDER_EYES_TEX,
-                tex_size: 64,
-                overlay_kind: OverlayKind::EyesTranslucent,
-                invisible_outline: false,
-            }],
+            adult_overlays: vec![eyes(entity_model::bake_spider_model(), SPIDER_EYES_TEX, 64)],
             baby_overlays: vec![],
         },
         MobDef {
@@ -1805,13 +1924,11 @@ fn mob_definitions() -> Vec<MobDef> {
                 64,
             )],
             baby: None,
-            adult_overlays: vec![VariantDef {
-                model: entity_model::bake_enderman_model(),
-                tex_variants: ENDERMAN_EYES_TEX,
-                tex_size: 64,
-                overlay_kind: OverlayKind::EyesTranslucent,
-                invisible_outline: false,
-            }],
+            adult_overlays: vec![eyes(
+                entity_model::bake_enderman_model(),
+                ENDERMAN_EYES_TEX,
+                64,
+            )],
             baby_overlays: vec![],
         },
         MobDef {
@@ -2090,13 +2207,11 @@ fn mob_definitions() -> Vec<MobDef> {
             )],
             baby: None,
             // Slot 0: the glowing eyes, same variant as the body.
-            adult_overlays: vec![VariantDef {
-                model: entity_model::bake_copper_golem_model(),
-                tex_variants: COPPER_GOLEM_EYES_TEX,
-                tex_size: 64,
-                overlay_kind: OverlayKind::EyesTranslucent,
-                invisible_outline: false,
-            }],
+            adult_overlays: vec![eyes(
+                entity_model::bake_copper_golem_model(),
+                COPPER_GOLEM_EYES_TEX,
+                64,
+            )],
             baby_overlays: vec![],
         },
         // TODO: `CustomHeadLayer` and `CrossedArmsItemLayer` need a
@@ -2227,6 +2342,73 @@ fn mob_definitions() -> Vec<MobDef> {
             baby_overlays: vec![],
         },
     ];
+    // Each falls back to its name on 1.21.11 and older.
+    const ARROW_TEX: &[&[ResourceId]] = &[
+        &[resource_id!(
+            "minecraft:textures/entity/projectiles/arrow.png"
+        )],
+        &[
+            resource_id!("minecraft:textures/entity/projectiles/arrow_tipped.png"),
+            resource_id!("minecraft:textures/entity/projectiles/tipped_arrow.png"),
+        ],
+    ];
+    const SPECTRAL_ARROW_TEX: &[&[ResourceId]] = &[&[
+        resource_id!("minecraft:textures/entity/projectiles/arrow_spectral.png"),
+        resource_id!("minecraft:textures/entity/projectiles/spectral_arrow.png"),
+    ]];
+    const TRIDENT_TEX: &[&[ResourceId]] = &[&[
+        resource_id!("minecraft:textures/entity/trident/trident.png"),
+        resource_id!("minecraft:textures/entity/trident.png"),
+    ]];
+    const ARMOR_STAND_TEX: &[&[ResourceId]] = &[&[
+        resource_id!("minecraft:textures/entity/armorstand/armorstand.png"),
+        resource_id!("minecraft:textures/entity/armorstand/wood.png"),
+    ]];
+    let single = |kind, anim, adult| MobDef {
+        kind,
+        anim,
+        adult: vec![adult],
+        baby: None,
+        adult_overlays: vec![],
+        baby_overlays: vec![],
+    };
+    defs.extend([
+        // `TippableArrowRenderer` (variant 1 tipped) and `SpectralArrowRenderer`.
+        single(
+            EntityKind::Arrow,
+            AnimationType::Arrow,
+            opaque(entity_model::bake_arrow_model(), ARROW_TEX, 32),
+        ),
+        single(
+            EntityKind::SpectralArrow,
+            AnimationType::Arrow,
+            opaque(entity_model::bake_arrow_model(), SPECTRAL_ARROW_TEX, 32),
+        ),
+        // TODO: a foil trident's `entitySolidGlint` needs an entity glint pass.
+        single(
+            EntityKind::Trident,
+            AnimationType::Static,
+            opaque(entity_model::bake_trident_model(), TRIDENT_TEX, 32),
+        ),
+        // A small stand draws the `ARMOR_STAND_SMALL` mesh (`isBaby` is
+        // `isSmall`).
+        MobDef {
+            baby: Some(opaque(
+                entity_model::bake_armor_stand_model(true),
+                ARMOR_STAND_TEX,
+                64,
+            )),
+            ..single(
+                EntityKind::ArmorStand,
+                AnimationType::ArmorStand,
+                opaque(
+                    entity_model::bake_armor_stand_model(false),
+                    ARMOR_STAND_TEX,
+                    64,
+                ),
+            )
+        },
+    ]);
     defs.extend(BOATS.into_iter().map(|(kind, tex)| {
         let (model, water_patch) = entity_model::bake_boat(kind);
         let tex_size = if crate::entity::is_chest_boat(kind) {
@@ -2448,7 +2630,7 @@ impl EntityRenderer {
         &mut self,
         device: &rhi::backend::Device,
         uuid: &uuid::Uuid,
-        skin: &crate::renderer::SkinData,
+        skin: &crate::player::skin::SkinData,
     ) {
         if !self.player_skins.contains_key(uuid) && self.player_skins.len() >= MAX_PLAYER_SKINS {
             tracing::warn!("Player skin cache full; keeping fallback texture for {uuid}");
@@ -2570,17 +2752,19 @@ impl EntityRenderer {
                 let layers = self.equipment_layers(&decor.equipment, |asset| &asset.llama_body);
                 self.push_equipment_draws(vi, v, mesh, layers, instances, &mut records);
             }
-            // TODO: baby armor (vanilla `HUMANOID_BABY` layer type +
-            // `HumanoidModel.createBabyArmorMeshSet`) needs anisotropic
-            // `CubeDeformation`, which pomme's model format lacks.
-            if v.info.is_baby {
-                continue;
+            if let Some(harness) = &v.info.happy_ghast_harness {
+                let mesh = &self.armor_meshes.happy_ghast_harness[v.info.is_baby as usize];
+                let layers = self.equipment_layers(harness, |asset| &asset.happy_ghast_body);
+                self.push_equipment_draws(vi, v, mesh, layers, instances, &mut records);
             }
             for slot in ARMOR_SUBMIT_ORDER {
                 let Some(armor) = &v.info.armor[slot] else {
                     continue;
                 };
-                let Some(mesh) = self.armor_meshes.for_entity(v.info.entity_kind, slot) else {
+                let Some(mesh) =
+                    self.armor_meshes
+                        .for_entity(v.info.entity_kind, v.info.is_baby, slot)
+                else {
                     continue;
                 };
                 let layers = self.armor_layers(armor, slot);
@@ -2812,6 +2996,20 @@ impl EntityRenderer {
                 info.is_baby,
                 &info.goat,
             ),
+            AnimationType::Wither => entity_model::compute_wither_anim(
+                model,
+                info.head_x_rot_deg,
+                local_head_y,
+                info.body_y_rot_deg,
+                info.age_in_ticks,
+                &info.wither,
+            ),
+            AnimationType::Ghast => {
+                entity_model::compute_ghast_anim(model, info.age_in_ticks, &info.happy_ghast)
+            }
+            AnimationType::EnderDragon => {
+                entity_model::compute_ender_dragon_anim(model, &info.ender_dragon)
+            }
             AnimationType::Axolotl => entity_model::compute_axolotl_anim(
                 model,
                 info.is_baby,
@@ -2926,6 +3124,10 @@ impl EntityRenderer {
                 info.rowing_time_left,
                 info.rowing_time_right,
             ),
+            AnimationType::Arrow => entity_model::compute_arrow_anim(model, info.arrow_shake),
+            AnimationType::ArmorStand => {
+                entity_model::compute_armor_stand_anim(model, &info.armor_stand)
+            }
             AnimationType::Static => entity_model::PartAnim::default(),
         }
     }
@@ -3005,23 +3207,27 @@ impl EntityRenderer {
                 | EntityKind::Skeleton
                 | EntityKind::Stray
                 | EntityKind::Bogged
+                | EntityKind::ArmorStand
         ) {
             return None;
         }
         let entry = self.mobs.get(&info.entity_kind)?;
         let variant = entry.base_variant(info.is_baby, self.effective_variant_index(info));
-        let parts = variant.model.compute_part_transforms(&self.compute_anim(
-            entry.anim,
-            &variant.model,
-            info,
-        ));
+        let mut anim = self.compute_anim(entry.anim, &variant.model, info);
+        // `ArmorStandModel.translateToHand` shows a hidden arm for the item.
+        if info.entity_kind == EntityKind::ArmorStand {
+            anim.scale.retain(|&(_, scale)| scale != glam::Vec3::ZERO);
+        }
+        let parts = variant.model.compute_part_transforms(&anim);
+        // `ItemInHandLayer.useBabyOffset`: never for an armor stand.
+        let baby_offset = info.is_baby && info.entity_kind != EntityKind::ArmorStand;
         let entity = Self::entity_matrix(info, anchor);
         // Part frames are vanilla's with Y negated (the bake negates it), so
         // the layer's steps go through the mirror back to vanilla's frame.
         let y_mirror = glam::Mat4::from_scale(glam::Vec3::new(1.0, -1.0, 1.0));
         let hand = |name: &str, right_arm: bool| {
             let arm = variant.model.parts.iter().position(|p| p.name == name)?;
-            Some(entity * parts[arm] * y_mirror * held_item::arm_to_item(right_arm, info.is_baby))
+            Some(entity * parts[arm] * y_mirror * held_item::arm_to_item(right_arm, baby_offset))
         };
         Some([hand("right_arm", true)?, hand("left_arm", false)?])
     }
@@ -3392,8 +3598,11 @@ impl EntityRenderer {
             .iter_mut()
             .chain(self.armor_meshes.husk.iter_mut())
             .chain(self.armor_meshes.zombie_villager.iter_mut())
+            .chain(self.armor_meshes.armor_stand.iter_mut())
+            .chain(self.armor_meshes.small_armor_stand.iter_mut())
             .chain(self.armor_meshes.llama_decor.iter_mut())
             .chain([&mut self.armor_meshes.baby_llama_decor])
+            .chain(self.armor_meshes.happy_ghast_harness.iter_mut())
         {
             std::mem::take(&mut mesh.vertex_buffer).destroy(device);
         }
@@ -3676,10 +3885,8 @@ fn collect_overlays<'a>(
 ) -> VariantGroups<'a> {
     let mut groups = VariantGroups::default();
     for (vi, v) in vis.iter().enumerate() {
-        // Energy swirl scrolls its UVs over time (vanilla `EnergySwirlLayer`).
         let uv = if kind == OverlayKind::SwirlAdditive {
-            let o = (v.info.age_in_ticks * 0.01).rem_euclid(1.0);
-            [o, o]
+            swirl_offset(v.info.entity_kind, v.info.age_in_ticks)
         } else {
             [0.0, 0.0]
         };
@@ -3706,6 +3913,16 @@ fn collect_overlays<'a>(
     groups
 }
 
+/// Vanilla `EnergySwirlLayer`'s UV scroll: each layer's `xOffset(t) % 1`,
+/// and `t * 0.01 % 1`.
+fn swirl_offset(kind: EntityKind, t: f32) -> [f32; 2] {
+    let x = match kind {
+        EntityKind::Wither => (t * 0.02).cos() * 3.0,
+        _ => t * 0.01,
+    };
+    [x % 1.0, t * 0.01 % 1.0]
+}
+
 fn hurt_color(info: &EntityRenderInfo) -> [f32; 4] {
     if info.has_red_overlay {
         HURT_OVERLAY
@@ -3728,8 +3945,10 @@ pub(crate) fn standing_eye_height(kind: EntityKind, is_baby: bool) -> f32 {
         EntityKind::Panda if is_baby => 0.28125,
         EntityKind::Armadillo if is_baby => 0.21875,
         EntityKind::Goat if is_baby => 0.59375,
+        EntityKind::HappyGhast if is_baby => 0.46875,
         EntityKind::Axolotl | EntityKind::Dolphin if is_baby => 0.09375,
         EntityKind::Mooshroom if is_baby => 0.69,
+        EntityKind::ArmorStand if is_baby => 0.9875,
         // Explicit `eyeHeight`s, halved; the 0.85 ratio would miss them.
         EntityKind::Sniffer
         | EntityKind::Bee
@@ -3839,7 +4058,14 @@ fn entity_visible(
         EntityKind::Sniffer => 0.6,
         _ => 0.0,
     };
-    let (cw, ch) = (w + 2.0 * inflate, h + 2.0 * inflate);
+    // `HappyGhastRenderer.getBoundingBoxForCulling` drops the box's floor by
+    // half its height.
+    let drop = if info.entity_kind == EntityKind::HappyGhast {
+        h * 0.5
+    } else {
+        0.0
+    };
+    let (cw, ch) = (w + 2.0 * inflate, h + drop + 2.0 * inflate);
     // A body transform (slime size/squish) can grow the entity well past its
     // base bounds: scale the sphere and its center by the largest axis scale,
     // and pad the radius by the translation (pure-rotation transforms still
@@ -3856,7 +4082,7 @@ fn entity_visible(
     });
     let radius = (0.5 * (2.0 * cw * cw + ch * ch).sqrt() + ANIM_MARGIN) * scale + shift;
     let mut q = (*info.position - eye).as_vec3();
-    q.y += h * 0.5 * scale;
+    q.y += (h - drop) * 0.5 * scale;
     // Distance-cull with the radius as margin so an oversized entity stays
     // visible while any of its body is in range.
     let max_dist = cull_dist + radius;
@@ -3957,7 +4183,7 @@ fn build_variants(
         .collect()
 }
 
-fn load_entity_texture(
+pub(super) fn load_entity_texture(
     device: &rhi::backend::Device,
     resources: &dyn ResourceManager,
     asset_keys: &[ResourceId],
@@ -4162,8 +4388,8 @@ pub(super) fn create_pipeline(
 
 #[cfg(test)]
 mod tests {
-    use azalea_inventory::ItemStack;
-    use azalea_inventory::components::{DyedColor, EquipmentSlot, Equippable};
+    use pomme_item::ItemStack;
+    use pomme_item::components::{DyedColor, EquipmentSlot, Equippable};
     use pomme_registry::builtin::ItemKind;
 
     use super::{
@@ -4275,8 +4501,8 @@ mod tests {
         assert_eq!(diamond_info.dyed_color, None);
         assert!(armor_render_info(Some(&diamond), EquipmentSlot::Chest).is_none());
 
-        let leather = ItemStack::new(ItemKind::LeatherChestplate, 1)
-            .with_component(DyedColor { rgb: 0x12_34_56 });
+        let leather =
+            ItemStack::new(ItemKind::LeatherChestplate, 1).with(&DyedColor { rgb: 0x12_34_56 });
         let leather_info = armor_render_info(Some(&leather), EquipmentSlot::Chest)
             .expect("leather chestplate should expose its default equippable asset");
         assert_eq!(&*leather_info.asset_id, "minecraft:leather");
@@ -4285,8 +4511,7 @@ mod tests {
 
     #[test]
     fn armor_render_info_respects_explicit_equippable_removal() {
-        let stripped =
-            ItemStack::new(ItemKind::DiamondHelmet, 1).with_component::<Equippable>(None);
+        let stripped = ItemStack::new(ItemKind::DiamondHelmet, 1).without::<Equippable>();
         assert!(armor_render_info(Some(&stripped), EquipmentSlot::Head).is_none());
     }
 

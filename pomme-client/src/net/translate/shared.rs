@@ -13,19 +13,7 @@ impl Rewrite {
             Self::Context(f) => f(t, id, payload, state),
             Self::SessionFrame(f) => f(id, payload, state),
             Self::Frame(f) => f(id, payload),
-            Self::Item(f) => f(
-                id,
-                payload,
-                t.game_ids.as_ref()?.items.as_ref()?.items(t.to_native),
-            ),
-            Self::Recipe(f) => f(
-                id,
-                payload,
-                RecipeCtx {
-                    remaps: t.to_native,
-                    layout: t.recipe_layout?,
-                },
-            ),
+            Self::Recipe(f) => f(id, payload, t.recipe_ctx()?),
         }
     }
 
@@ -36,7 +24,6 @@ impl Rewrite {
             (Self::Context(a), Self::Context(b)) => std::ptr::fn_addr_eq(a, b),
             (Self::Frame(a), Self::Frame(b)) => std::ptr::fn_addr_eq(a, b),
             (Self::SessionFrame(a), Self::SessionFrame(b)) => std::ptr::fn_addr_eq(a, b),
-            (Self::Item(a), Self::Item(b)) => std::ptr::fn_addr_eq(a, b),
             (Self::Recipe(a), Self::Recipe(b)) => std::ptr::fn_addr_eq(a, b),
             _ => false,
         }
@@ -420,9 +407,58 @@ pub(super) fn translate_update_attributes_uuid(
     Some(out)
 }
 
-/// One pre-1.21 attribute modifier: the 16-byte UUID id becomes a hex
-/// resource location; the amount and operation (a 0-2 byte at 765, so its
-/// own varint encoding) copy verbatim.
+/// Vanilla `AttributeModifierIdFix.ID_MAP`: the `minecraft:` id 1.21 gave
+/// each modifier the game itself adds, by the UUID it had before. The client
+/// adds and removes some of them too (sprinting), and has to meet the
+/// server's copy under the same id.
+#[rustfmt::skip]
+const LEGACY_MODIFIER_IDS: [(u128, &str); 40] = [
+    (0x736565d2e1a7403da3f81aeb3e302542, "creative_mode_block_range"),
+    (0x98491ef697b14584ae8271a8cc85cf73, "creative_mode_entity_range"),
+    (0x91aeaa56376b4498935b2f7f68070635, "effect.speed"),
+    (0x7107de5e7ce84030940e514c1f160890, "effect.slowness"),
+    (0xaf8b6e3f33284c0aaa365ba2bb9dbef3, "effect.haste"),
+    (0x55fced67e92a486e9800b47f202c4386, "effect.mining_fatigue"),
+    (0x648d70646a604f598abec2c23a6dd7a9, "effect.strength"),
+    (0xc0105bf3aef846b09ebc92943757ccbe, "effect.jump_boost"),
+    (0x22653b89116e49dc9b6b9971489b5be5, "effect.weakness"),
+    (0x5d6f0ba2118646acb896c61c5cee99cc, "effect.health_boost"),
+    (0xeae29cf0701e4ed6883a96f798f3dab5, "effect.absorption"),
+    (0x03c3c89d70374b42869fb146bcb64d2e, "effect.luck"),
+    (0xcc5af1422bd24215b6362605aed11727, "effect.unluck"),
+    (0x6555be7463b341f1a24577833b3c2562, "evil"),
+    (0x1eaf83ff72074596b37ad7a07b3ec4ce, "powder_snow"),
+    (0x662a6b8dda3e4c1c881396ea6097278d, "sprinting"),
+    (0x020e0dfb87ae46539556831010e291a0, "attacking"),
+    (0x766bfa6411f311ea8d71362b9e155667, "baby"),
+    (0x7e0292f2943448d5a29f9583af7df27f, "covered"),
+    (0x9e36292401de4ddda2b2d0f7a405a174, "suffocating"),
+    (0x5cd17e52a79a43d3a52990fde04b181e, "drinking"),
+    (0xb9766b5995664402bc1f2ee2a276d836, "baby"),
+    (0x49455a497ec545bab8863b90b23a1718, "attacking"),
+    (0x845db27cc624495f8c9f6020a9a58b6b, "armor.boots"),
+    (0xd8499b040e664726ab2964469d734e0d, "armor.leggings"),
+    (0x9f3d476dc1184544836564846904b48e, "armor.chestplate"),
+    (0x2ad3f246fee14e67b88669fd380bb150, "armor.helmet"),
+    (0xc1c727718b8eba4aace081a93c8928b2, "armor.body"),
+    (0xb572ecd2ac0c4071abde9594af072a37, "enchantment.fire_protection"),
+    (0x40a9968f5c664e2fb7f42ec2f4b3e450, "enchantment.blast_protection"),
+    (0x07a65791f64d4e7986c7f83932f007ec, "enchantment.respiration"),
+    (0x60b1b7dbfffd4ad0817cd6c6a93d8a45, "enchantment.aqua_affinity"),
+    (0x11dc269a447646c0aff39e17d7eb6801, "enchantment.depth_strider"),
+    (0x87f46a96686f4796b03522e16ee9e038, "enchantment.soul_speed"),
+    (0xb9716dbd50df4080850e70347d24e687, "enchantment.soul_speed"),
+    (0x92437d00c3a74f2e8f6c1f21585d5dd0, "enchantment.swift_sneak"),
+    (0x5d3d087bdebe4037b53ed84f3ff51f17, "enchantment.sweeping_edge"),
+    (0x3ceb37c0db6246b5bd02785457b01d96, "enchantment.efficiency"),
+    (0xcb3f55d3645c4f38a4979c13a33db5cf, "base_attack_damage"),
+    (0xfa233e1c41804865b01bbcce9785aca3, "base_attack_speed"),
+];
+
+/// One pre-1.21 attribute modifier: the 16-byte UUID id becomes the id 1.21
+/// gave it ([`LEGACY_MODIFIER_IDS`]), or a hex resource location; the amount
+/// and operation (a 0-2 byte at 765, so its own varint encoding) copy
+/// verbatim.
 pub(super) fn translate_modifier_uuid(
     cur: &mut Cursor<&[u8]>,
     out: &mut Vec<u8>,
@@ -430,11 +466,14 @@ pub(super) fn translate_modifier_uuid(
 ) -> Option<()> {
     let uuid_at = cur.position() as usize;
     advance(cur, 16)?;
-    let name: String = payload[uuid_at..uuid_at + 16]
+    let uuid = u128::from_be_bytes(payload[uuid_at..uuid_at + 16].try_into().ok()?);
+    let rl = match LEGACY_MODIFIER_IDS
         .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let rl = format!("minecraft:{name}");
+        .find(|(legacy, _)| *legacy == uuid)
+    {
+        Some((_, id)) => format!("minecraft:{id}"),
+        None => format!("minecraft:{uuid:032x}"),
+    };
     wire::write_varint(out, rl.len() as u32);
     out.extend_from_slice(rl.as_bytes());
     let tail_at = cur.position() as usize;
@@ -523,7 +562,7 @@ pub(super) fn copy_nbt(cur: &mut Cursor<&[u8]>, out: &mut Vec<u8>) -> Option<()>
 
 /// Copies one `Holder<SoundEvent>` (varint id + 1, or 0 followed by the
 /// inline definition: location string plus an optional fixed range),
-/// remapping a referenced id into 26.2's space.
+/// remapping a referenced id into the native space.
 pub(super) fn translate_sound_holder(
     cur: &mut Cursor<&[u8]>,
     out: &mut Vec<u8>,
@@ -572,77 +611,6 @@ pub(super) fn advance(cur: &mut Cursor<&[u8]>, n: usize) -> Option<()> {
     Some(())
 }
 
-/// Reads a 26.3 `VecDelta` (`ClientboundMoveEntityPacket`) for `step_count`
-/// steps — zero is one plain `xa/ya/za` short triple, otherwise `ticks, xa,
-/// ya, za` per step — and collapses it to the end displacement 26.2 carries.
-/// Each step's shorts are relative to the previous step's position
-/// (`VecDelta.Stepped.decode` advances the codec base per step), so the sum
-/// is exact; a sum past the short range saturates until the next
-/// `entity_position_sync`. The tick offsets shape only the intermediate
-/// positions, which 26.2's readers never had.
-/// TODO: keep the per-step path once entities interpolate along one.
-pub(super) fn collapse_vec_delta(cur: &mut Cursor<&[u8]>, step_count: u32) -> Option<[i16; 3]> {
-    let mut sum = [0i32; 3];
-    for _ in 0..step_count.max(1) {
-        if step_count > 0 {
-            varint_span(cur)?; // ticks
-        }
-        for c in &mut sum {
-            *c += i32::from(read_u16(cur)? as i16);
-        }
-    }
-    Some(sum.map(|c| c.clamp(i16::MIN.into(), i16::MAX.into()) as i16))
-}
-
-/// Advances past a 26.3 `PositionPath` (varint tag: 0 = one `Vec3`, 1 = a
-/// counted list of `Vec3` + tick-offset varint steps), returning the 24
-/// position bytes it ends at.
-pub(super) fn read_position_path_end<'a>(cur: &mut Cursor<&'a [u8]>) -> Option<&'a [u8]> {
-    let stepped = match var_u32(cur)? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    let steps = if stepped { var_u32(cur)? } else { 1 };
-    let mut end = None;
-    for _ in 0..steps {
-        let at = cur.position() as usize;
-        advance(cur, 24)?;
-        end = Some(at);
-        if stepped {
-            varint_span(cur)?; // tick offset
-        }
-    }
-    let data: &'a [u8] = cur.get_ref();
-    end.map(|at| &data[at..at + 24])
-}
-
-/// Rewrites the `previousGameType` of a `CommonPlayerSpawnInfo` starting at
-/// `spawn_info_at`: 26.3 sends an optional varint (0 = none, else id + 1)
-/// where 26.2 reads a signed byte (-1 = none). `gameType` before it went
-/// from a byte to a varint, byte-identical for its four values.
-pub(super) fn rewrite_previous_game_type(
-    id: u32,
-    payload: &[u8],
-    spawn_info_at: usize,
-) -> Option<Vec<u8>> {
-    let mut cur = Cursor::new(payload);
-    cur.set_position(spawn_info_at as u64);
-    varint_span(&mut cur)?; // dimension type
-    skip_utf(&mut cur)?; // dimension
-    advance(&mut cur, 8)?; // seed
-    varint_span(&mut cur)?; // game type
-    let previous_at = cur.position() as usize;
-    let previous = var_u32(&mut cur)?;
-
-    let mut out = Vec::with_capacity(payload.len() + 1);
-    wire::write_varint(&mut out, id);
-    out.extend_from_slice(&payload[..previous_at]);
-    out.push(previous.checked_sub(1).map_or(0xFF, |g| g as u8));
-    out.extend_from_slice(&payload[cur.position() as usize..]);
-    Some(out)
-}
-
 pub(super) fn read_f64s<const N: usize>(cur: &mut Cursor<&[u8]>) -> Option<[f64; N]> {
     let mut v = [0.0; N];
     for c in &mut v {
@@ -655,10 +623,8 @@ pub(super) fn read_f64s<const N: usize>(cur: &mut Cursor<&[u8]>) -> Option<[f64;
 
 /// Rewrites `commands`, whose argument-type registry (`ArgumentTypeInfos`)
 /// gains and renames parsers between versions: every parser id is remapped
-/// by name, and a parser 26.2 lacks (26.3's five singletons) becomes the one a
-/// 26.2 server sent for the same argument. Node and property layouts are
-/// unchanged from 1.20.1 to 26.3 (`ClientboundCommandsPacket`), so node
-/// indices never move.
+/// by name. Node and property layouts are unchanged from 1.20.1 to 26.3
+/// (`ClientboundCommandsPacket`), so node indices never move.
 pub(super) fn translate_commands(
     id: u32,
     payload: &[u8],
@@ -684,15 +650,11 @@ pub(super) fn translate_commands(
         if node_type == 2 {
             let parser = var_u32(&mut cur)?;
             let name = wire_registries.name_of(ClientRegistry::CommandArgumentType, parser)?;
-            match remaps.remap(ClientRegistry::CommandArgumentType, parser) {
-                Some(native) => {
-                    wire::write_varint(&mut out, native);
-                    let at = cur.position() as usize;
-                    skip_parser_properties(&mut cur, name)?;
-                    out.extend_from_slice(&payload[at..cur.position() as usize]);
-                }
-                None => write_substitute_parser(&mut out, name)?,
-            }
+            let native = remaps.remap(ClientRegistry::CommandArgumentType, parser)?;
+            wire::write_varint(&mut out, native);
+            let at = cur.position() as usize;
+            skip_parser_properties(&mut cur, name)?;
+            out.extend_from_slice(&payload[at..cur.position() as usize]);
             if flags & 0x10 != 0 {
                 copy_utf(&mut cur, &mut out)?; // suggestions
             }
@@ -724,34 +686,6 @@ pub(super) fn skip_parser_properties(cur: &mut Cursor<&[u8]>, parser: &str) -> O
         if flags & bit != 0 {
             advance(cur, bound)?;
         }
-    }
-    Some(())
-}
-
-/// Writes the native parser standing in for a 26.3-only one, as a 26.2
-/// server sent the same argument: `/place feature` read a `resource_key`
-/// over configured features (26.2 `PlaceCommand`), slot sources item slots,
-/// and the swing animation (an unquoted `none`/`whack`/`stab`) a single
-/// word. The number providers take an id or inline SNBT; a resource
-/// location covers the id form.
-pub(super) fn write_substitute_parser(out: &mut Vec<u8>, parser: &str) -> Option<()> {
-    let native = match parser {
-        "feature" => "resource_key",
-        "slot_source" => "item_slots",
-        "swing_animation" => "brigadier:string",
-        "context_float_provider" | "context_int_provider" => "resource_location",
-        _ => return None,
-    };
-    let native = RegistryTable::native().id_of(ClientRegistry::CommandArgumentType, native)?;
-    wire::write_varint(out, native);
-    match parser {
-        "feature" => {
-            let registry = "minecraft:worldgen/configured_feature";
-            wire::write_varint(out, registry.len() as u32);
-            out.extend_from_slice(registry.as_bytes());
-        }
-        "swing_animation" => wire::write_varint(out, 0), // SINGLE_WORD
-        _ => {}
     }
     Some(())
 }
