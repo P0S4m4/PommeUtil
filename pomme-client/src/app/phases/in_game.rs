@@ -7213,7 +7213,7 @@ fn lightmap_info(game: &GameState, brightness: f32, partial_tick: f32) -> Lightm
         block_light_tint: with(attributes.block_light_tint, game.block_light_flicker + 1.4),
         sky_light_color: with(attributes.sky_light_color, attributes.sky_light_factor),
         ambient_color: with(attributes.ambient_light_color, brightness),
-        night_vision_color: with(attributes.night_vision_color, 0.0),
+        night_vision_color: with(attributes.night_vision_color, 1.0),
         ..bytemuck::Zeroable::zeroed()
     }
 }
