@@ -8,6 +8,7 @@
 ## Features
 
 Offline mode support
+
 Fullbright
 
 ## Contributing
