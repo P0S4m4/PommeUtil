@@ -5,7 +5,7 @@ use crate::dirs::DataDirs;
 #[derive(Parser, Debug)]
 #[command(name = "pomme", about = "Minecraft client")]
 pub struct LaunchArgs {
-    #[arg(long, default_value_t = true)]
+    #[arg(long, default_value_t = false)]
     pub offline: bool,
 
     #[arg(long)]
