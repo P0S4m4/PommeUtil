@@ -204,7 +204,7 @@ pub fn run(args: LaunchArgs, platform: Platform) {
         args.username,
         args.uuid,
         args.access_token,
-        cfg!(not(debug_assertions)),
+        cfg!(not(debug_assertions)) && !args.offline,
         cfg!(mobile),
     );
 
