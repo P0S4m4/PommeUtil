@@ -5,6 +5,10 @@
 
 ---
 
+## Features
+
+Offline mode support
+
 ## Contributing
 
 Contributions are welcome.
