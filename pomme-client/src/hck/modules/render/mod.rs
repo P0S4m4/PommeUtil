@@ -16,7 +16,7 @@ pub const MODULES: &[Module] = &[Module {
     id: fullbright::ID,
     name: fullbright::NAME,
     desc: fullbright::DESC,
-    default_bind: Some(InputKey::Keyboard(KeyCode::F6)),
+    default_bind: None,
     settings: fullbright::SETTINGS,
     hooks: ModuleHooks {
         lightmap: Some(fullbright::on_lightmap),

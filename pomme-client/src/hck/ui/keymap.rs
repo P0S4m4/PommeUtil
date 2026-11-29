@@ -192,6 +192,7 @@ pub(super) const PROMPT_BOOL_FALSE: KeyChord =
 // Universal argument
 // =============================================================
 
+
 const MAX_UNIVERSAL_ARGUMENT: u32 = 1_000_000;
 
 #[derive(Debug, Clone, Copy)]
@@ -202,7 +203,7 @@ enum UniversalOperator {
 
 #[derive(Debug, Clone, Copy)]
 struct UniversalTerm {
-    operator: Option<UniversalOperator>,
+    operator: UniversalOperator,
     value: u32,
 }
 
@@ -210,119 +211,107 @@ struct UniversalTerm {
 pub(super) struct UniversalArgument {
     terms: Vec<UniversalTerm>,
     next_operator: Option<UniversalOperator>,
-    current: Option<u32>,
 }
 
 impl UniversalArgument {
-    /// Alt+A selects multiplication for the next operand.
-    /// Alt+Shift+A selects addition for the next operand.
+    /// Alt+A selects addition.
+    /// Alt+Shift+A selects multiplication.
     pub fn stack(&mut self, shift: bool) {
-        let operator = if shift {
-            UniversalOperator::Add
-        } else {
+        self.next_operator = Some(if shift {
             UniversalOperator::Multiply
-        };
-
-        if let Some(value) = self.current.take() {
-            self.terms.push(UniversalTerm {
-                operator: self.next_operator.take(),
-                value,
-            });
-        }
-
-        if !self.terms.is_empty() || self.current.is_none() {
-            self.next_operator = Some(operator);
-        }
+        } else {
+            UniversalOperator::Add
+        });
     }
 
+    /// Returns true when an operator is waiting for its operand.
+    pub fn awaiting_digit(&self) -> bool {
+        self.next_operator.is_some()
+    }
+
+    /// Adds one digit as the operand of the selected operator.
+    ///
+    /// A second digit requires another operator chord. This prevents
+    /// navigation keys from being accidentally consumed as more digits.
     pub fn push_digit(&mut self, digit: u32) -> Result<(), ()> {
-        let current = self.current.unwrap_or(0);
+        if digit > 9 {
+            return Err(());
+        }
 
-        let next = current
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(digit))
-            .filter(|value| *value <= MAX_UNIVERSAL_ARGUMENT)
-            .ok_or(())?;
+        let operator = self.next_operator.take().ok_or(())?;
 
-        self.current = Some(next);
+        self.terms.push(UniversalTerm {
+            operator,
+            value: digit,
+        });
+
         Ok(())
     }
 
+    /// Evaluates all terms from left to right.
+    ///
+    /// The first operator determines the initial accumulator:
+    /// addition starts at 0, multiplication starts at 1.
     pub fn evaluate(&self) -> Option<u32> {
-        let mut value = self.terms.first()?.value;
+        let first = self.terms.first()?;
+
+        let mut value = match first.operator {
+            UniversalOperator::Add => 0,
+            UniversalOperator::Multiply => 1,
+        };
+
+        value = apply_operator(first.operator, value, first.value)?;
 
         for term in self.terms.iter().skip(1) {
-            value = apply_operator(term.operator?, value, term.value)?;
-        }
-
-        if let Some(current) = self.current {
-            if let Some(operator) = self.next_operator {
-                value = apply_operator(operator, value, current)?;
-            } else if self.terms.is_empty() {
-                value = current;
-            }
+            value = apply_operator(term.operator, value, term.value)?;
         }
 
         Some(value)
     }
 
-    pub fn finish(mut self) -> Result<u32, ()> {
-        if let Some(value) = self.current.take() {
-            self.terms.push(UniversalTerm {
-                operator: self.next_operator.take(),
-                value,
-            });
-        }
-
+    pub fn finish(self) -> Result<u32, ()> {
         if self.terms.is_empty() {
             return Ok(1);
         }
 
+        // An operator without a following operand is ignored.
         self.evaluate().ok_or(())
     }
 
+    /// Formats the expression without spaces around operators.
+    ///
+    /// Examples:
+    /// C-u 3*5+3
+    /// C-u 3*_
+    /// C-u +_
     pub fn display(&self) -> String {
         let mut output = String::from("C-u");
 
         for (index, term) in self.terms.iter().enumerate() {
-            if index > 0 {
-                output.push_str(match term.operator {
-                    Some(UniversalOperator::Add) => " + ",
-                    Some(UniversalOperator::Multiply) => " * ",
-                    None => " ? ",
-                });
-            } else {
+            if index == 0 {
                 output.push(' ');
+            } else {
+                output.push(match term.operator {
+                    UniversalOperator::Add => '+',
+                    UniversalOperator::Multiply => '*',
+                });
             }
 
             output.push_str(&term.value.to_string());
         }
 
-        if let Some(current) = self.current {
+        if let Some(operator) = self.next_operator {
             if self.terms.is_empty() {
                 output.push(' ');
-            } else {
-                output.push_str(match self.next_operator {
-                    Some(UniversalOperator::Add) => " + ",
-                    Some(UniversalOperator::Multiply) => " * ",
-                    None => " ? ",
-                });
             }
 
-            output.push_str(&current.to_string());
-
-            if !self.terms.is_empty() {
-                if let Some(result) = self.evaluate() {
-                    output.push_str(&format!(" = {result}"));
-                }
-            }
-        } else if !self.terms.is_empty() {
-            output.push_str(match self.next_operator {
-                Some(UniversalOperator::Add) => " + _",
-                Some(UniversalOperator::Multiply) => " * _",
-                None => " ? _",
+            output.push(match operator {
+                UniversalOperator::Add => '+',
+                UniversalOperator::Multiply => '*',
             });
-        } else {
+
+            output.push('_');
+        } else if self.terms.is_empty() {
             output.push_str(" _");
         }
 
@@ -365,22 +354,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn universal_argument_addition() {
+    fn addition_as_first_operation() {
         let mut arg = UniversalArgument::default();
-        arg.push_digit(6).unwrap();
-        arg.stack(true);
-        arg.push_digit(6).unwrap();
 
-        assert_eq!(arg.finish(), Ok(12));
+        arg.stack(false);
+        arg.push_digit(3).unwrap();
+
+        assert_eq!(arg.finish(), Ok(3));
     }
 
     #[test]
-    fn universal_argument_multiplication() {
+    fn multiplication_as_first_operation() {
         let mut arg = UniversalArgument::default();
-        arg.push_digit(6).unwrap();
+
+        arg.stack(true);
+        arg.push_digit(3).unwrap();
+
+        assert_eq!(arg.finish(), Ok(3));
+    }
+
+    #[test]
+    fn repeated_multiplication() {
+        let mut arg = UniversalArgument::default();
+
+        arg.stack(true);
+        arg.push_digit(3).unwrap();
+
+        arg.stack(true);
+        arg.push_digit(3).unwrap();
+
+        assert_eq!(arg.finish(), Ok(9));
+    }
+
+    #[test]
+    fn multiplication_then_addition() {
+        let mut arg = UniversalArgument::default();
+
+        arg.stack(true);
+        arg.push_digit(3).unwrap();
+
         arg.stack(false);
+        arg.push_digit(3).unwrap();
+
+        assert_eq!(arg.finish(), Ok(6));
+    }
+
+    #[test]
+    fn addition_then_multiplication_is_left_to_right() {
+        let mut arg = UniversalArgument::default();
+
+        arg.stack(false);
+        arg.push_digit(3).unwrap();
+
+        arg.stack(true);
+        arg.push_digit(5).unwrap();
+
+        arg.stack(false);
+        arg.push_digit(3).unwrap();
+
+        assert_eq!(arg.finish(), Ok(24));
+    }
+
+    #[test]
+    fn each_operand_is_one_digit() {
+        let mut arg = UniversalArgument::default();
+
+        arg.stack(true);
         arg.push_digit(6).unwrap();
 
-        assert_eq!(arg.finish(), Ok(36));
+        assert!(arg.push_digit(7).is_err());
+        assert_eq!(arg.finish(), Ok(6));
+    }
+
+    #[test]
+    fn expression_formatting() {
+        let mut arg = UniversalArgument::default();
+
+        arg.stack(true);
+        arg.push_digit(3).unwrap();
+
+        arg.stack(true);
+        arg.push_digit(5).unwrap();
+
+        arg.stack(false);
+        arg.push_digit(3).unwrap();
+
+        assert_eq!(arg.display(), "C-u 3*5+3");
+        assert_eq!(arg.finish(), Ok(18));
+    }
+
+    #[test]
+    fn incomplete_operator_is_not_applied() {
+        let mut arg = UniversalArgument::default();
+
+        arg.stack(true);
+        arg.push_digit(3).unwrap();
+
+        arg.stack(false);
+
+        assert_eq!(arg.finish(), Ok(3));
+    }
+
+    #[test]
+    fn digit_mapping() {
+        assert_eq!(universal_digit(KeyCode::KeyA), Some(0));
+        assert_eq!(universal_digit(KeyCode::KeyJ), Some(6));
+        assert_eq!(universal_digit(KeyCode::KeyK), Some(7));
+        assert_eq!(universal_digit(KeyCode::Semicolon), Some(9));
     }
 }

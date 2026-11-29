@@ -40,15 +40,15 @@ impl HckUiState {
     }
 
     /// Opens or closes the interface.
-pub fn set_open(&mut self, open: bool, manager: &ModuleManager) {
-    self.open = open;
+    pub fn set_open(&mut self, open: bool, manager: &ModuleManager) {
+        self.open = open;
 
-    if open {
-        self.navigation.reconcile(manager);
-    } else {
-        self.cancel_interaction();
+        if open {
+            self.navigation.reconcile(manager);
+        } else {
+            self.cancel_interaction();
+        }
     }
-}
 
     /// Processes a pressed keyboard key.
     ///
@@ -110,24 +110,37 @@ pub fn set_open(&mut self, open: bool, manager: &ModuleManager) {
         // -------------------------------------------------------------
 
         if self.universal_argument.is_some() {
-            // Do not interpret unrelated Alt chords as argument input.
+            // Do not let key-repeat events turn the digit key into a command.
+            if repeat {
+                return false;
+            }
+
+            // Alt+A was already handled above. Other Alt chords are ignored
+            // while an argument is being entered.
             if alt {
                 return false;
             }
 
-            if let Some(digit) = keymap::universal_digit(key) {
-                let result = self.universal_argument.as_mut().unwrap().push_digit(digit);
+            let awaiting_digit = self
+                .universal_argument
+                .as_ref()
+                .is_some_and(keymap::UniversalArgument::awaiting_digit);
 
-                if result.is_err() {
-                    self.universal_argument = None;
-                    self.pending_argument = None;
-                    self.message = "Universal argument is too large".to_owned();
+            if awaiting_digit {
+                if let Some(digit) = keymap::universal_digit(key) {
+                    let result = self.universal_argument.as_mut().unwrap().push_digit(digit);
+
+                    if result.is_err() {
+                        self.universal_argument = None;
+                        self.pending_argument = None;
+                        self.message = "Invalid universal argument".to_owned();
+                    }
+
+                    return false;
                 }
-
-                return false;
             }
 
-            // First non-digit key finishes the argument.
+            // The argument is complete. Process this same key as the command.
             if !self.finish_universal_argument() {
                 return false;
             }
@@ -354,29 +367,34 @@ pub fn set_open(&mut self, open: bool, manager: &ModuleManager) {
     ///
     /// Temporary interaction state takes priority over ordinary messages.
     pub fn message_line(&self) -> String {
+        let mut line = self
+            .binding_sequence
+            .iter()
+            .map(|key| keymap::key_label(*key))
+            .collect::<Vec<_>>()
+            .join(" ");
+
         if let Some(argument) = &self.universal_argument {
-            return argument.display();
+            if !line.is_empty() {
+                line.push(' ');
+            }
+
+            line.push_str(&argument.display());
+            return line;
         }
 
-        if !self.binding_sequence.is_empty() {
-            let sequence = self
-                .binding_sequence
-                .iter()
-                .map(|key| keymap::key_label(*key))
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            let mut line = format!("{sequence} ...");
-
-            if let Some(argument) = self.pending_argument {
-                line.push_str(&format!("  [arg: {argument}]"));
+        if let Some(argument) = self.pending_argument {
+            if !line.is_empty() {
+                line.push_str(&format!(" C-u {argument}"));
+            } else {
+                line = format!("C-u {argument}");
             }
 
             return line;
         }
 
-        if let Some(argument) = self.pending_argument {
-            return format!("C-u {argument}");
+        if !line.is_empty() {
+            return line;
         }
 
         self.message.clone()
@@ -394,11 +412,7 @@ pub fn set_open(&mut self, open: bool, manager: &ModuleManager) {
 
     fn start_universal_argument(&mut self, shift: bool) {
         if self.universal_argument.is_none() {
-            // A universal argument starts a new interaction.
-            self.binding_groups.clear();
-            self.binding_sequence.clear();
             self.pending_argument = None;
-
             self.universal_argument = Some(keymap::UniversalArgument::default());
         }
 
@@ -490,47 +504,36 @@ impl NavigationState {
         }
     }
 
-    pub fn move_selection(
-    &mut self,
-    direction: i32,
-    manager: &ModuleManager,
-) {
-    self.move_selection_by(direction, 1, manager);
-}
-
-pub fn move_selection_by(
-    &mut self,
-    direction: i32,
-    amount: u32,
-    manager: &ModuleManager,
-) {
-    self.reconcile(manager);
-
-    let children = self.children(manager);
-
-    if children.is_empty() {
-        self.selected = None;
-        self.scroll = 0;
-        return;
+    pub fn move_selection(&mut self, direction: i32, manager: &ModuleManager) {
+        self.move_selection_by(direction, 1, manager);
     }
 
-    let current = self
-        .selected
-        .and_then(|id| children.iter().position(|child| *child == id))
-        .unwrap_or(0);
+    pub fn move_selection_by(&mut self, direction: i32, amount: u32, manager: &ModuleManager) {
+        self.reconcile(manager);
 
-    let amount = amount as usize;
+        let children = self.children(manager);
 
-    let next = if direction < 0 {
-        current.saturating_sub(amount)
-    } else {
-        current
-            .saturating_add(amount)
-            .min(children.len() - 1)
-    };
+        if children.is_empty() {
+            self.selected = None;
+            self.scroll = 0;
+            return;
+        }
 
-    self.selected = Some(children[next]);
-}
+        let current = self
+            .selected
+            .and_then(|id| children.iter().position(|child| *child == id))
+            .unwrap_or(0);
+
+        let amount = amount as usize;
+
+        let next = if direction < 0 {
+            current.saturating_sub(amount)
+        } else {
+            current.saturating_add(amount).min(children.len() - 1)
+        };
+
+        self.selected = Some(children[next]);
+    }
 
     /// Enters an object or selects a single-choice entry.
     pub fn activate(&mut self, manager: &mut ModuleManager) {
