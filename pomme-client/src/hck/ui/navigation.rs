@@ -11,7 +11,14 @@ pub struct HckUiState {
     open: bool,
     pub(super) navigation: NavigationState,
     message: String,
+    /// Nested keybinding groups currently being entered.
     binding_groups: Vec<&'static BindingGroup>,
+    /// Actual keys pressed to reach the current binding group.
+    binding_sequence: Vec<KeyCode>,
+    /// Universal argument currently being constructed.
+    universal_argument: Option<keymap::UniversalArgument>,
+    /// Completed argument waiting for the next action.
+    pending_argument: Option<u32>,
 }
 
 impl Default for HckUiState {
@@ -19,8 +26,11 @@ impl Default for HckUiState {
         Self {
             open: false,
             navigation: NavigationState::default(),
-            message: "Test".to_owned(),
+            message: String::new(),
             binding_groups: Vec::new(),
+            binding_sequence: Vec::new(),
+            universal_argument: None,
+            pending_argument: None,
         }
     }
 }
@@ -31,13 +41,15 @@ impl HckUiState {
     }
 
     /// Opens or closes the interface.
-    pub fn set_open(&mut self, open: bool, manager: &ModuleManager) {
-        self.open = open;
+pub fn set_open(&mut self, open: bool, manager: &ModuleManager) {
+    self.open = open;
 
-        if open {
-            self.navigation.reconcile(manager);
-        }
+    if open {
+        self.navigation.reconcile(manager);
+    } else {
+        self.cancel_interaction();
     }
+}
 
     /// Processes a pressed keyboard key.
     ///
@@ -45,41 +57,85 @@ impl HckUiState {
     ///
     /// Navigation keys support OS key repeat. Actions such as
     /// toggling and activation only execute on the initial press.
+
     pub fn handle_key(
         &mut self,
         key: KeyCode,
         repeat: bool,
         alt: bool,
+        shift: bool,
         manager: &mut ModuleManager,
     ) -> bool {
         if !self.open {
             return false;
         }
 
-        // Global cancel: cancels a pending prefix or prompt.
-        if alt && key == keymap::GLOBAL_CANCEL.key && !repeat {
-            if !self.binding_groups.is_empty() {
-                self.binding_groups.clear();
-                self.message = "Cancelled".to_owned();
-            }
-
+        // Modifier-only events aren't binding candidates.
+        //
+        // This fixes "No binding for Alt" when the user presses Alt
+        // before entering an Alt+G or Alt+A chord.
+        if keymap::is_modifier_key(key) {
             return false;
         }
 
-        match key {
-            // Alt+Tab is the normal way to toggle HCK.
-            // Escape remains a convenient close operation.
-            KeyCode::Escape if !repeat => {
-                self.open = false;
-                self.binding_groups.clear();
-                return true;
-            }
+        // -------------------------------------------------------------
+        // Global cancel: Alt+G
+        // -------------------------------------------------------------
 
-            _ => {}
+        if alt && key == keymap::GLOBAL_CANCEL.key && !repeat {
+            self.cancel_interaction();
+            return false;
         }
 
         // -------------------------------------------------------------
-        // Resolve the next key in an active binding group.
+        // Close interface
+        // -------------------------------------------------------------
+
+        if key == KeyCode::Escape && !repeat {
+            self.cancel_interaction();
+            self.open = false;
+            return true;
+        }
+
+        // -------------------------------------------------------------
+        // Universal argument: Alt+A / Alt+Shift+A
+        // -------------------------------------------------------------
+
+        if alt && key == KeyCode::KeyA && !repeat {
+            self.start_universal_argument(shift);
+            return false;
+        }
+
+        // -------------------------------------------------------------
+        // Universal argument numeric input
+        // -------------------------------------------------------------
+
+        if self.universal_argument.is_some() {
+            // Do not interpret unrelated Alt chords as argument input.
+            if alt {
+                return false;
+            }
+
+            if let Some(digit) = keymap::universal_digit(key) {
+                let result = self.universal_argument.as_mut().unwrap().push_digit(digit);
+
+                if result.is_err() {
+                    self.universal_argument = None;
+                    self.pending_argument = None;
+                    self.message = "Universal argument is too large".to_owned();
+                }
+
+                return false;
+            }
+
+            // First non-digit key finishes the argument.
+            if !self.finish_universal_argument() {
+                return false;
+            }
+        }
+
+        // -------------------------------------------------------------
+        // Active nested binding group
         // -------------------------------------------------------------
 
         if let Some(group) = self.binding_group() {
@@ -93,17 +149,25 @@ impl HckUiState {
                 Some(binding) => {
                     if !self.binding_available(binding, manager) {
                         self.binding_groups.clear();
+                        self.binding_sequence.clear();
+
                         self.message = "Binding unavailable for this object".to_owned();
+
                         return false;
                     }
+
                     match binding.target {
                         BindingTarget::Group(child) => {
+                            self.binding_sequence.push(key);
                             self.binding_groups.push(child);
+
                             self.message.clear();
                         }
 
                         BindingTarget::Action(action) => {
                             self.binding_groups.clear();
+                            self.binding_sequence.clear();
+
                             self.execute_binding_action(action, manager);
                         }
                     }
@@ -111,7 +175,10 @@ impl HckUiState {
 
                 None => {
                     self.binding_groups.clear();
-                    self.message = format!("No binding for {key:?}");
+                    self.binding_sequence.clear();
+
+                    self.pending_argument = None;
+                    self.message = format!("No binding for {}", keymap::key_label(key),);
                 }
             }
 
@@ -120,32 +187,47 @@ impl HckUiState {
         }
 
         // -------------------------------------------------------------
-        // Normal mode: immediate navigation bindings.
+        // Normal mode
         // -------------------------------------------------------------
 
+        let argument = self.pending_argument.unwrap_or(1);
+
         match key {
-            // IJKL layout:
+            // IJKL:
             // I = Up
-            // J = Left / Parent
+            // J = Parent
             // K = Down
-            // L = Right / Enter
+            // L = Enter
             KeyCode::KeyI | KeyCode::ArrowUp => {
-                self.navigation.move_selection(-1, manager);
+                self.pending_argument = None;
+
+                self.navigation.move_selection_by(-1, argument, manager);
             }
 
             KeyCode::KeyK | KeyCode::ArrowDown => {
-                self.navigation.move_selection(1, manager);
+                self.pending_argument = None;
+
+                self.navigation.move_selection_by(1, argument, manager);
             }
 
             KeyCode::KeyJ | KeyCode::ArrowLeft if !repeat => {
-                self.navigation.go_parent(manager);
+                self.pending_argument = None;
+
+                for _ in 0..argument.min(self.navigation.path.len() as u32) {
+                    self.navigation.go_parent(manager);
+                }
             }
 
             KeyCode::KeyL | KeyCode::ArrowRight | KeyCode::Enter | KeyCode::NumpadEnter
                 if !repeat =>
             {
+                self.pending_argument = None;
+
                 let selected = self.navigation.selected;
 
+                // Entering an object is performed once. A numeric
+                // prefix is reserved for the command execution layer
+                // when we introduce typed commands.
                 self.navigation.activate(manager);
 
                 match selected {
@@ -161,13 +243,13 @@ impl HckUiState {
                 }
             }
 
-            // Space is a leader key, not an immediate action.
+            // Space enters the root's local binding group.
             KeyCode::Space if !repeat => {
                 if let Some(binding) = keymap::NORMAL_BINDINGS
                     .iter()
                     .find(|binding| binding.key == KeyCode::Space)
                 {
-                    self.activate_binding(binding.target, manager);
+                    self.activate_binding(binding.key, binding.target, manager);
                 }
             }
 
@@ -188,25 +270,38 @@ impl HckUiState {
     /// Actions that cannot currently operate on the selected object
     /// are omitted from the suggestions.
     pub(super) fn binding_hints(&self, manager: &ModuleManager) -> Vec<&'static Binding> {
-        let Some(group) = self.binding_group() else {
+        let bindings = if let Some(group) = self.binding_group() {
+            group.bindings
+        } else if self.universal_argument.is_some() {
+            // Universal argument mode exposes the root binding group.
+            keymap::ROOT_GROUP.bindings
+        } else {
             return Vec::new();
         };
 
-        group
-            .bindings
+        bindings
             .iter()
             .filter(|binding| self.binding_available(binding, manager))
             .collect()
     }
 
-    fn activate_binding(&mut self, target: BindingTarget, manager: &mut ModuleManager) {
+    fn activate_binding(
+        &mut self,
+        key: KeyCode,
+        target: BindingTarget,
+        manager: &mut ModuleManager,
+    ) {
         match target {
             BindingTarget::Group(group) => {
+                self.binding_sequence.push(key);
                 self.binding_groups.push(group);
                 self.message.clear();
             }
 
             BindingTarget::Action(action) => {
+                self.binding_groups.clear();
+                self.binding_sequence.clear();
+
                 self.execute_binding_action(action, manager);
             }
         }
@@ -217,30 +312,119 @@ impl HckUiState {
             BindingAction::ToggleSelected => {
                 let selected = self.navigation.selected;
 
-                self.navigation.toggle_selected(manager);
+                let repetitions = self.pending_argument.take().unwrap_or(1);
+
+                // Toggling the same Boolean/object repeatedly is equivalent
+                // to one toggle for odd counts and no change for even counts.
+                if repetitions % 2 == 1 {
+                    self.navigation.toggle_selected(manager);
+                }
 
                 if let Some(ObjectId::Module(module)) = selected {
                     let module_name = crate::hck::modules::find(module)
                         .map(|module| module.name)
                         .unwrap_or("Module");
 
-                    self.message = format!(
-                        "{} {}",
-                        module_name,
-                        if manager.is_enabled(module) {
-                            "enabled"
-                        } else {
-                            "disabled"
-                        }
-                    );
+                    let status = if repetitions % 2 == 0 {
+                        "unchanged"
+                    } else if manager.is_enabled(module) {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    };
+
+                    self.message = format!("{module_name} {status}");
                 } else {
-                    self.message = "Value toggled".to_owned();
+                    self.message = if repetitions % 2 == 0 {
+                        "No change (even argument)".to_owned()
+                    } else {
+                        "Value toggled".to_owned()
+                    };
                 }
             }
 
             BindingAction::EditSelected => {
-                // The typed prompt implementation comes next.
+                self.pending_argument = None;
+
                 self.message = "Value editing will be available through prompts".to_owned();
+            }
+        }
+    }
+
+    /// Returns the content of the bottom message/input row.
+    ///
+    /// Temporary interaction state takes priority over ordinary messages.
+    pub fn message_line(&self) -> String {
+        if let Some(argument) = &self.universal_argument {
+            return argument.display();
+        }
+
+        if !self.binding_sequence.is_empty() {
+            let sequence = self
+                .binding_sequence
+                .iter()
+                .map(|key| keymap::key_label(*key))
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            let mut line = format!("{sequence} ...");
+
+            if let Some(argument) = self.pending_argument {
+                line.push_str(&format!("  [arg: {argument}]"));
+            }
+
+            return line;
+        }
+
+        if let Some(argument) = self.pending_argument {
+            return format!("C-u {argument}");
+        }
+
+        self.message.clone()
+    }
+
+    fn cancel_interaction(&mut self) {
+        self.binding_groups.clear();
+        self.binding_sequence.clear();
+
+        self.universal_argument = None;
+        self.pending_argument = None;
+
+        self.message.clear();
+    }
+
+    fn start_universal_argument(&mut self, shift: bool) {
+        if self.universal_argument.is_none() {
+            // A universal argument starts a new interaction.
+            self.binding_groups.clear();
+            self.binding_sequence.clear();
+            self.pending_argument = None;
+
+            self.universal_argument = Some(keymap::UniversalArgument::default());
+        }
+
+        if let Some(argument) = &mut self.universal_argument {
+            argument.stack(shift);
+        }
+
+        self.message.clear();
+    }
+
+    fn finish_universal_argument(&mut self) -> bool {
+        let Some(argument) = self.universal_argument.take() else {
+            return true;
+        };
+
+        match argument.finish() {
+            Ok(value) => {
+                self.pending_argument = Some(value);
+                true
+            }
+
+            Err(()) => {
+                self.pending_argument = None;
+                self.message = "Universal argument overflow".to_owned();
+                false
             }
         }
     }
@@ -307,30 +491,47 @@ impl NavigationState {
         }
     }
 
-    pub fn move_selection(&mut self, direction: i32, manager: &ModuleManager) {
-        self.reconcile(manager);
+    pub fn move_selection(
+    &mut self,
+    direction: i32,
+    manager: &ModuleManager,
+) {
+    self.move_selection_by(direction, 1, manager);
+}
 
-        let children = self.children(manager);
+pub fn move_selection_by(
+    &mut self,
+    direction: i32,
+    amount: u32,
+    manager: &ModuleManager,
+) {
+    self.reconcile(manager);
 
-        if children.is_empty() {
-            self.selected = None;
-            self.scroll = 0;
-            return;
-        }
+    let children = self.children(manager);
 
-        let current = self
-            .selected
-            .and_then(|id| children.iter().position(|child| *child == id))
-            .unwrap_or(0);
-
-        let next = if direction < 0 {
-            current.saturating_sub(1)
-        } else {
-            (current + 1).min(children.len() - 1)
-        };
-
-        self.selected = Some(children[next]);
+    if children.is_empty() {
+        self.selected = None;
+        self.scroll = 0;
+        return;
     }
+
+    let current = self
+        .selected
+        .and_then(|id| children.iter().position(|child| *child == id))
+        .unwrap_or(0);
+
+    let amount = amount as usize;
+
+    let next = if direction < 0 {
+        current.saturating_sub(amount)
+    } else {
+        current
+            .saturating_add(amount)
+            .min(children.len() - 1)
+    };
+
+    self.selected = Some(children[next]);
+}
 
     /// Enters an object or selects a single-choice entry.
     pub fn activate(&mut self, manager: &mut ModuleManager) {
@@ -467,7 +668,6 @@ impl NavigationState {
 
         self.scroll..(self.scroll + visible_rows).min(item_count)
     }
-
 }
 
 impl HckUiState {
@@ -485,11 +685,7 @@ impl HckUiState {
 }
 
 impl HckUiState {
-    fn binding_available(
-        &self,
-        binding: &Binding,
-        manager: &ModuleManager,
-    ) -> bool {
+    fn binding_available(&self, binding: &Binding, manager: &ModuleManager) -> bool {
         let selected = self
             .navigation
             .selected

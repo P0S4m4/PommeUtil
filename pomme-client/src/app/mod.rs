@@ -926,10 +926,13 @@ impl ApplicationHandler for App {
                             } else {
                                 let alt = self.core.input.key_mods().alt;
 
+                                let modifiers = self.core.input.key_mods();
+
                                 if self.core.hck_ui.handle_key(
                                     code,
                                     event.repeat,
-                                    alt,
+                                    modifiers.alt,
+                                    modifiers.shift,
                                     &mut self.core.hck,
                                 ) {
                                     // Existing HCK close handling.

@@ -12,7 +12,10 @@ use crate::hck::{
 use crate::renderer::pipelines::menu_overlay::MenuElement;
 use crate::ui::text::TextSpan;
 
-use super::HckUiState;
+use super::{
+    HckUiState,
+    keymap::{self, Binding},
+};
 
 const BG: [f32; 4] = [0.025, 0.032, 0.046, 0.94];
 const STATUS_BG: [f32; 4] = [0.12, 0.16, 0.22, 0.98];
@@ -39,7 +42,9 @@ const HORIZONTAL_PADDING: f32 = 8.0;
 const ACCENT_WIDTH: f32 = 2.0;
 const SEPARATOR_HEIGHT: f32 = 1.0;
 
-const HINT_HEIGHT: f32 = LINE_HEIGHT;
+const UI_GAP: f32 = 1.0;
+const HINT_ROW_GAP: f32 = 1.0;
+
 const FONT_ADVANCE_RATIO: f32 = 0.6;
 
 /// Builds the full-screen HCK overlay.
@@ -65,29 +70,45 @@ let margin = 8.0;
 
 let message_y = screen_h - MESSAGE_HEIGHT;
 
-// Only reserve a hint row when we're inside a binding group.
+// Resolve and wrap all available bindings.
 let binding_hints = ui.binding_hints(manager);
 
-let hint_height = if binding_hints.is_empty() {
+let hint_rows = wrap_binding_hints(
+    &binding_hints,
+    screen_w - margin * 2.0,
+);
+
+let hint_height = if hint_rows.is_empty() {
     0.0
 } else {
-    HINT_HEIGHT
+    hint_rows.len() as f32 * LINE_HEIGHT
+        + hint_rows.len().saturating_sub(1) as f32 * HINT_ROW_GAP
 };
 
-let hint_y = message_y - hint_height;
-let status_y = hint_y - STATUS_HEIGHT;
+// One-pixel gap between every UI region.
+let hint_y = message_y - UI_GAP - hint_height;
+
+let status_y = if hint_rows.is_empty() {
+    message_y - UI_GAP - STATUS_HEIGHT
+} else {
+    hint_y - UI_GAP - STATUS_HEIGHT
+};
 
 let header_height = HEADER_HEIGHT;
-let canvas_y = header_height;
-let canvas_bottom = status_y;
 
-// This is a height, not a text position.
+// Leave one pixel after the header.
+let canvas_y = header_height + UI_GAP;
+
+// Leave one pixel before the status bar.
+let canvas_bottom = status_y - UI_GAP;
+
 let row_height = ROW_HEIGHT;
-    let available_height = (canvas_bottom - canvas_y).max(0.0);
 
-    let visible_rows = (available_height / row_height)
-        .floor()
-        .max(1.0) as usize;
+let available_height = (canvas_bottom - canvas_y).max(0.0);
+
+let visible_rows = (available_height / row_height)
+    .floor()
+    .max(1.0) as usize;
 
     let path = ui.navigation.path.clone();
     let children = ui.navigation.children(manager);
@@ -293,20 +314,29 @@ push_text(
 // Binding suggestions
 // -------------------------------------------------------------
 
-if !binding_hints.is_empty() {
+// -------------------------------------------------------------
+// Binding suggestions
+// -------------------------------------------------------------
+
+for (row_index, row) in hint_rows.iter().enumerate() {
+    let row_y = hint_y
+        + row_index as f32 * (LINE_HEIGHT + HINT_ROW_GAP);
+
+    // Each hint line has its own background, leaving the one-pixel
+    // separation between consecutive lines visible.
     elements.push(rect(
         0.0,
-        hint_y,
+        row_y,
         screen_w,
-        HINT_HEIGHT,
+        LINE_HEIGHT,
         STATUS_BG,
     ));
 
     let mut spans = Vec::new();
 
-    for binding in &binding_hints {
+    for binding in row {
         spans.push(make_span(
-            key_label(binding.key),
+            keymap::key_label(binding.key),
             ACCENT,
         ));
 
@@ -324,7 +354,7 @@ if !binding_hints.is_empty() {
     push_spans(
         elements,
         margin,
-        line_text_y(hint_y),
+        line_text_y(row_y),
         spans,
     );
 }
@@ -342,16 +372,18 @@ if !binding_hints.is_empty() {
     ));
 
     // No prompt marker and no cursor unless an actual prompt is active.
-    if !ui.message().is_empty() {
-        push_text(
-            elements,
-            margin,
-            line_text_y(message_y),
-            ui.message().to_owned(),
-            FONT_SCALE,
-            MUTED,
-        );
-    }
+let message = ui.message_line();
+
+if !message.is_empty() {
+    push_text(
+        elements,
+        margin,
+        line_text_y(message_y),
+        message,
+        FONT_SCALE,
+        MUTED,
+    );
+}
 }
 
 fn rect(
@@ -526,13 +558,51 @@ fn line_text_y(line_top: f32) -> f32 {
 
     (line_top + baseline - FONT_BASELINE).round()
 }
-fn key_label(key: winit::keyboard::KeyCode) -> &'static str {
-    use winit::keyboard::KeyCode;
-
-    match key {
-        KeyCode::KeyT => "t",
-        KeyCode::KeyE => "e",
-        KeyCode::Space => "SPC",
-        _ => "?",
+/// Wraps binding suggestions into multiple lines.
+///
+/// Width estimation uses JetBrains Mono's monospaced advance.
+/// Every binding stays together on one line.
+fn wrap_binding_hints(
+    bindings: &[&'static Binding],
+    max_width: f32,
+) -> Vec<Vec<&'static Binding>> {
+    if bindings.is_empty() {
+        return Vec::new();
     }
+
+    let character_width = FONT_RASTER_SIZE * FONT_ADVANCE_RATIO;
+    let max_width = max_width.max(character_width);
+
+    let mut rows: Vec<Vec<&'static Binding>> = Vec::new();
+    let mut current_row = Vec::new();
+    let mut current_width = 0.0_f32;
+
+    for binding in bindings {
+        let key_width =
+            keymap::key_label(binding.key).chars().count();
+
+        let name_width = binding.name.chars().count();
+
+        // key + space + name + four separator spaces
+        let character_count = key_width + 1 + name_width + 4;
+
+        let item_width =
+            character_count as f32 * character_width;
+
+        if !current_row.is_empty()
+            && current_width + item_width > max_width
+        {
+            rows.push(std::mem::take(&mut current_row));
+            current_width = 0.0;
+        }
+
+        current_row.push(*binding);
+        current_width += item_width;
+    }
+
+    if !current_row.is_empty() {
+        rows.push(current_row);
+    }
+
+    rows
 }
