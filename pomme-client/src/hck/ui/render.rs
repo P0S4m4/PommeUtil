@@ -1,4 +1,3 @@
-
 use crate::hck::{
     ModuleManager,
     objects::{
@@ -27,9 +26,14 @@ const MUTED: [f32; 4] = [0.56, 0.62, 0.71, 1.0];
 const VALUE: [f32; 4] = [0.63, 0.84, 0.72, 1.0];
 
 const SCALE: f32 = 1.0;
-const FONT_SIZE: f32 = 12.0;
+const FONT_RASTER_SIZE: f32 = 12.0;
 const FONT_SCALE: f32 = 8.0;
-const ROW_HEIGHT: f32 = 18.0;
+
+const LINE_HEIGHT: f32 = 24.0;
+const HEADER_HEIGHT: f32 = LINE_HEIGHT;
+const ROW_HEIGHT: f32 = LINE_HEIGHT;
+const STATUS_HEIGHT: f32 = LINE_HEIGHT;
+const MESSAGE_HEIGHT: f32 = LINE_HEIGHT;
 
 /// Builds the full-screen HCK overlay.
 ///
@@ -50,20 +54,17 @@ pub fn build(
 
     ui.navigation.reconcile(manager);
 
-    let margin = 8.0 * SCALE;
+    let margin = line_text_y(0.0);
 
     // The two bottom rows are reserved independently of Pomme's GUI scale.
-    let message_height = 18.0 * SCALE;
-    let status_height = 16.0 * SCALE;
+    let message_y = screen_h - MESSAGE_HEIGHT;
+let status_y = message_y - STATUS_HEIGHT;
 
-    let message_y = screen_h - message_height;
-    let status_y = message_y - status_height;
-
-    let header_height = 26.0 * SCALE;
+let header_height = HEADER_HEIGHT;
     let canvas_y = header_height;
     let canvas_bottom = status_y;
 
-    let row_height = ROW_HEIGHT * SCALE;
+    let row_height = line_text_y(ROW_HEIGHT);
     let available_height = (canvas_bottom - canvas_y).max(0.0);
 
     let visible_rows = (available_height / row_height)
@@ -163,7 +164,7 @@ push_spans(
             elements.push(rect(
                 0.0,
                 row_y,
-                2.0 * SCALE,
+                line_text_y(0.0),
                 row_height,
                 ACCENT,
             ));
@@ -175,7 +176,7 @@ push_spans(
         push_text(
             elements,
             margin,
-            row_y + 3.0,
+            line_text_y(row_y),
             format!("{prefix}{}{suffix}", view.name),
             FONT_SCALE,
             if is_selected { TEXT } else { MUTED },
@@ -191,7 +192,7 @@ push_spans(
             push_text(
                 elements,
                 screen_w * 0.72,
-                row_y + 3.0,
+                line_text_y(row_y),
                 value,
                 FONT_SCALE,
                 VALUE,
@@ -209,7 +210,7 @@ push_spans(
         0.0,
         status_y,
         screen_w,
-        status_height,
+        STATUS_HEIGHT,
         STATUS_BG,
     ));
 
@@ -217,8 +218,8 @@ push_spans(
     elements.push(rect(
         0.0,
         status_y,
-        2.0 * SCALE,
-        status_height,
+        line_text_y(0.0),
+        STATUS_HEIGHT,
         ACCENT,
     ));
 
@@ -262,7 +263,7 @@ push_spans(
         0.0,
         message_y,
         screen_w,
-        message_height,
+        MESSAGE_HEIGHT,
         MESSAGE_BG,
     ));
 
@@ -271,9 +272,9 @@ push_spans(
         push_text(
             elements,
             margin,
-            message_y + 5.0 * SCALE,
+            line_text_y(message_y),
             ui.message().to_owned(),
-            FONT_SIZE,
+            FONT_RASTER_SIZE,
             MUTED,
         );
     }
@@ -438,4 +439,8 @@ fn push_spans(
         scale: FONT_SCALE,
         centered: false,
     });
+}
+
+fn line_text_y(line_top: f32) -> f32 {
+    (line_top + (LINE_HEIGHT - FONT_RASTER_SIZE) * 0.5).round()
 }
