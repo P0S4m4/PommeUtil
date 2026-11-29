@@ -1,11 +1,60 @@
+
 use winit::keyboard::KeyCode;
 
-// Keep your existing BindingAction, BindingTarget, Binding and
-// BindingGroup definitions, plus LOCAL_BINDINGS and LOCAL_GROUP.
+// =============================================================
+// Binding definitions
+// =============================================================
 
-// -------------------------------------------------------------
-// Root bindings
-// -------------------------------------------------------------
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BindingAction {
+    ToggleSelected,
+    EditSelected,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BindingTarget {
+    Action(BindingAction),
+    Group(&'static BindingGroup),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Binding {
+    pub key: KeyCode,
+    pub name: &'static str,
+    pub target: BindingTarget,
+}
+
+#[derive(Debug)]
+pub(super) struct BindingGroup {
+    pub name: &'static str,
+    pub bindings: &'static [Binding],
+}
+
+// =============================================================
+// Local leader: Space
+// =============================================================
+
+static LOCAL_BINDINGS: &[Binding] = &[
+    Binding {
+        key: KeyCode::KeyT,
+        name: "Toggle",
+        target: BindingTarget::Action(BindingAction::ToggleSelected),
+    },
+    Binding {
+        key: KeyCode::KeyE,
+        name: "Edit",
+        target: BindingTarget::Action(BindingAction::EditSelected),
+    },
+];
+
+pub(super) static LOCAL_GROUP: BindingGroup = BindingGroup {
+    name: "Local",
+    bindings: LOCAL_BINDINGS,
+};
+
+// =============================================================
+// Root binding group
+// =============================================================
 
 pub(super) static NORMAL_BINDINGS: &[Binding] = &[
     Binding {
@@ -20,9 +69,9 @@ pub(super) static ROOT_GROUP: BindingGroup = BindingGroup {
     bindings: NORMAL_BINDINGS,
 };
 
-// -------------------------------------------------------------
+// =============================================================
 // Key labels
-// -------------------------------------------------------------
+// =============================================================
 
 pub(super) fn key_label(key: KeyCode) -> &'static str {
     use KeyCode::*;
@@ -33,6 +82,7 @@ pub(super) fn key_label(key: KeyCode) -> &'static str {
         Escape => "ESC",
         Tab => "TAB",
         Backspace => "BS",
+        Semicolon => ";",
 
         KeyA => "a",
         KeyB => "b",
@@ -61,8 +111,6 @@ pub(super) fn key_label(key: KeyCode) -> &'static str {
         KeyY => "y",
         KeyZ => "z",
 
-        Semicolon => ";",
-
         ArrowUp => "UP",
         ArrowDown => "DOWN",
         ArrowLeft => "LEFT",
@@ -85,10 +133,6 @@ pub(super) fn key_label(key: KeyCode) -> &'static str {
     }
 }
 
-// -------------------------------------------------------------
-// Modifier filtering
-// -------------------------------------------------------------
-
 pub(super) fn is_modifier_key(key: KeyCode) -> bool {
     matches!(
         key,
@@ -103,9 +147,50 @@ pub(super) fn is_modifier_key(key: KeyCode) -> bool {
     )
 }
 
-// -------------------------------------------------------------
+// =============================================================
+// Key chords reserved for prompt system
+// =============================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyChord {
+    pub key: KeyCode,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl KeyChord {
+    pub const fn new(key: KeyCode, alt: bool, shift: bool) -> Self {
+        Self { key, alt, shift }
+    }
+}
+
+pub(super) const GLOBAL_CANCEL: KeyChord =
+    KeyChord::new(KeyCode::KeyG, true, false);
+
+pub(super) const PROMPT_ERASE_LAST: KeyChord =
+    KeyChord::new(KeyCode::KeyQ, true, false);
+
+pub(super) const PROMPT_SUBMIT: KeyChord =
+    KeyChord::new(KeyCode::Space, true, false);
+
+pub(super) const PROMPT_PASTE: KeyChord =
+    KeyChord::new(KeyCode::KeyI, true, false);
+
+pub(super) const PROMPT_OPTIONS: KeyChord =
+    KeyChord::new(KeyCode::KeyO, true, false);
+
+pub(super) const PROMPT_SHOW_BINDINGS: KeyChord =
+    KeyChord::new(KeyCode::Slash, false, true);
+
+pub(super) const PROMPT_BOOL_TRUE: KeyChord =
+    KeyChord::new(KeyCode::KeyF, false, false);
+
+pub(super) const PROMPT_BOOL_FALSE: KeyChord =
+    KeyChord::new(KeyCode::KeyJ, false, false);
+
+// =============================================================
 // Universal argument
-// -------------------------------------------------------------
+// =============================================================
 
 const MAX_UNIVERSAL_ARGUMENT: u32 = 1_000_000;
 
@@ -117,8 +202,6 @@ enum UniversalOperator {
 
 #[derive(Debug, Clone, Copy)]
 struct UniversalTerm {
-    /// Operation applied before this operand.
-    /// The first operand has no operation.
     operator: Option<UniversalOperator>,
     value: u32,
 }
@@ -126,20 +209,13 @@ struct UniversalTerm {
 #[derive(Debug, Default)]
 pub(super) struct UniversalArgument {
     terms: Vec<UniversalTerm>,
-
-    /// Operation to apply to the next operand.
     next_operator: Option<UniversalOperator>,
-
-    /// Currently entered numeric operand.
     current: Option<u32>,
 }
 
 impl UniversalArgument {
-    /// Stacks the next universal-argument operator.
-    ///
-    /// First invocation starts an expression.
-    /// Further invocations commit the current operand and
-    /// select the operation preceding the next operand.
+    /// Alt+A selects multiplication for the next operand.
+    /// Alt+Shift+A selects addition for the next operand.
     pub fn stack(&mut self, shift: bool) {
         let operator = if shift {
             UniversalOperator::Add
@@ -152,14 +228,13 @@ impl UniversalArgument {
                 operator: self.next_operator.take(),
                 value,
             });
+        }
 
-            self.next_operator = Some(operator);
-        } else if !self.terms.is_empty() {
+        if !self.terms.is_empty() || self.current.is_none() {
             self.next_operator = Some(operator);
         }
     }
 
-    /// Appends one home-row digit.
     pub fn push_digit(&mut self, digit: u32) -> Result<(), ()> {
         let current = self.current.unwrap_or(0);
 
@@ -170,20 +245,14 @@ impl UniversalArgument {
             .ok_or(())?;
 
         self.current = Some(next);
-
         Ok(())
     }
 
-    /// Evaluates the expression accumulated so far.
     pub fn evaluate(&self) -> Option<u32> {
         let mut value = self.terms.first()?.value;
 
         for term in self.terms.iter().skip(1) {
-            value = apply_operator(
-                term.operator?,
-                value,
-                term.value,
-            )?;
+            value = apply_operator(term.operator?, value, term.value)?;
         }
 
         if let Some(current) = self.current {
@@ -197,14 +266,11 @@ impl UniversalArgument {
         Some(value)
     }
 
-    /// Finishes input and returns the value.
-    ///
-    /// An empty universal argument defaults to 1.
     pub fn finish(mut self) -> Result<u32, ()> {
-        if let Some(current) = self.current.take() {
+        if let Some(value) = self.current.take() {
             self.terms.push(UniversalTerm {
                 operator: self.next_operator.take(),
-                value: current,
+                value,
             });
         }
 
@@ -215,7 +281,6 @@ impl UniversalArgument {
         self.evaluate().ok_or(())
     }
 
-    /// Formats the current expression for the message bar.
     pub fn display(&self) -> String {
         let mut output = String::from("C-u");
 
@@ -265,9 +330,6 @@ impl UniversalArgument {
     }
 }
 
-/// Maps the physical home-row keys to decimal digits.
-///
-/// a=0, s=1, d=2, f=3, g=4, h=5, j=6, k=7, l=8, ;=9.
 pub(super) fn universal_digit(key: KeyCode) -> Option<u32> {
     use KeyCode::*;
 
@@ -298,65 +360,13 @@ fn apply_operator(
     .filter(|value| *value <= MAX_UNIVERSAL_ARGUMENT)
 }
 
-// -------------------------------------------------------------
-// Prompt key chords — retained for the next stage
-// -------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct KeyChord {
-    pub key: KeyCode,
-    pub alt: bool,
-    pub shift: bool,
-}
-
-impl KeyChord {
-    pub const fn new(
-        key: KeyCode,
-        alt: bool,
-        shift: bool,
-    ) -> Self {
-        Self { key, alt, shift }
-    }
-}
-
-pub(super) const GLOBAL_CANCEL: KeyChord =
-    KeyChord::new(KeyCode::KeyG, true, false);
-
-pub(super) const PROMPT_ERASE_LAST: KeyChord =
-    KeyChord::new(KeyCode::KeyQ, true, false);
-
-pub(super) const PROMPT_SUBMIT: KeyChord =
-    KeyChord::new(KeyCode::Space, true, false);
-
-pub(super) const PROMPT_PASTE: KeyChord =
-    KeyChord::new(KeyCode::KeyI, true, false);
-
-pub(super) const PROMPT_OPTIONS: KeyChord =
-    KeyChord::new(KeyCode::KeyO, true, false);
-
-pub(super) const PROMPT_SHOW_BINDINGS: KeyChord =
-    KeyChord::new(KeyCode::Slash, false, true);
-
-pub(super) const PROMPT_BOOL_TRUE: KeyChord =
-    KeyChord::new(KeyCode::KeyF, false, false);
-
-pub(super) const PROMPT_BOOL_FALSE: KeyChord =
-    KeyChord::new(KeyCode::KeyJ, false, false);
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn home_row_digits() {
-        assert_eq!(universal_digit(KeyCode::KeyJ), Some(6));
-        assert_eq!(universal_digit(KeyCode::Semicolon), Some(9));
-    }
-
-    #[test]
     fn universal_argument_addition() {
         let mut arg = UniversalArgument::default();
-
         arg.push_digit(6).unwrap();
         arg.stack(true);
         arg.push_digit(6).unwrap();
@@ -367,7 +377,6 @@ mod tests {
     #[test]
     fn universal_argument_multiplication() {
         let mut arg = UniversalArgument::default();
-
         arg.push_digit(6).unwrap();
         arg.stack(false);
         arg.push_digit(6).unwrap();

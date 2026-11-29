@@ -221,15 +221,6 @@ impl ObjectResolver {
         };
 
         let view = match id {
-            ObjectId::ModulesRoot => ObjectView::empty(
-                id,
-                parent,
-                "Modules",
-                "Browse registered modules.",
-                ObjectKind::Root,
-                has_children,
-            ),
-
             ObjectId::HckRoot => ObjectView::empty(
                 id,
                 parent,

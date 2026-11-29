@@ -2,7 +2,6 @@ use winit::keyboard::KeyCode;
 
 use super::keymap::{self, Binding, BindingAction, BindingGroup, BindingTarget};
 use crate::hck::ModuleManager;
-use crate::hck::modules::SettingId;
 use crate::hck::objects::{ObjectId, ObjectResolver};
 use crate::hck::settings::SettingValue;
 
