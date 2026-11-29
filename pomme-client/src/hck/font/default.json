@@ -1,0 +1,10 @@
+{
+  "providers": [
+    {
+      "type": "ttf",
+      "file": "hck:jetbrains_mono.ttf",
+      "size": 12.0,
+      "oversample": 2.0
+    }
+  ]
+}

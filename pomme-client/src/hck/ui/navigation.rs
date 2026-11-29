@@ -12,6 +12,8 @@ use crate::hck::{
 pub struct HckUiState {
     open: bool,
     pub(super) navigation: NavigationState,
+
+    message: String,
 }
 
 impl Default for HckUiState {
@@ -19,6 +21,7 @@ impl Default for HckUiState {
         Self {
             open: false,
             navigation: NavigationState::default(),
+            message: "".to_owned(),
         }
     }
 }
@@ -342,5 +345,19 @@ impl NavigationState {
         self.scroll = self.scroll.min(max_scroll);
 
         self.scroll..(self.scroll + visible_rows).min(item_count)
+    }
+}
+
+impl HckUiState {
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn set_message(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+    }
+
+    pub fn clear_message(&mut self) {
+        self.message.clear();
     }
 }

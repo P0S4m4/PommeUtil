@@ -11,33 +11,63 @@ use crate::hck::{
 };
 
 use crate::renderer::pipelines::menu_overlay::MenuElement;
+use crate::ui::text::TextSpan;
 
 use super::HckUiState;
 
-const COLOR_BACKGROUND: [f32; 4] = [0.025, 0.030, 0.045, 0.94];
-const COLOR_DIM: [f32; 4] = [0.0, 0.0, 0.0, 0.28];
-const COLOR_HEADER: [f32; 4] = [0.20, 0.55, 0.90, 1.0];
-const COLOR_TEXT: [f32; 4] = [0.92, 0.93, 0.97, 1.0];
-const COLOR_MUTED: [f32; 4] = [0.58, 0.62, 0.70, 1.0];
-const COLOR_VALUE: [f32; 4] = [0.60, 0.85, 0.72, 1.0];
-const COLOR_SELECTED: [f32; 4] = [0.16, 0.30, 0.46, 0.92];
+const BG: [f32; 4] = [0.025, 0.032, 0.046, 0.94];
+const STATUS_BG: [f32; 4] = [0.12, 0.16, 0.22, 0.98];
+const MESSAGE_BG: [f32; 4] = [0.015, 0.020, 0.030, 0.98];
 
-/// Appends the HCK interface to Pomme's in-game MenuElement list.
+const SELECTION_BG: [f32; 4] = [0.14, 0.22, 0.32, 0.90];
+
+const ACCENT: [f32; 4] = [0.43, 0.70, 1.0, 1.0];
+const TEXT: [f32; 4] = [0.88, 0.91, 0.96, 1.0];
+const MUTED: [f32; 4] = [0.56, 0.62, 0.71, 1.0];
+const VALUE: [f32; 4] = [0.63, 0.84, 0.72, 1.0];
+
+const SCALE: f32 = 1.0;
+const FONT_SIZE: f32 = 12.0;
+const ROW_HEIGHT: f32 = 24.0;
+
+/// Builds the full-screen HCK overlay.
+///
+/// `gui_scale` is intentionally ignored. HCK uses its own UI scale.
 pub fn build(
     elements: &mut Vec<MenuElement>,
     screen_w: f32,
     screen_h: f32,
-    gui_scale: f32,
+    _gui_scale: f32,
     manager: &ModuleManager,
     ui: &mut HckUiState,
 ) {
-    if !ui.is_open() {
+    if !ui.is_open() || screen_w <= 0.0 || screen_h <= 0.0 {
         return;
     }
 
     let resolver = ObjectResolver;
 
     ui.navigation.reconcile(manager);
+
+    let margin = 8.0 * SCALE;
+
+    // The two bottom rows are reserved independently of Pomme's GUI scale.
+    let message_height = 18.0 * SCALE;
+    let status_height = 16.0 * SCALE;
+
+    let message_y = screen_h - message_height;
+    let status_y = message_y - status_height;
+
+    let header_height = 26.0 * SCALE;
+    let canvas_y = header_height;
+    let canvas_bottom = status_y;
+
+    let row_height = ROW_HEIGHT * SCALE;
+    let available_height = (canvas_bottom - canvas_y).max(0.0);
+
+    let visible_rows = (available_height / row_height)
+        .floor()
+        .max(1.0) as usize;
 
     let path = ui.navigation.path.clone();
     let children = ui.navigation.children(manager);
@@ -47,79 +77,37 @@ pub fn build(
         .and_then(|id| children.iter().position(|child| *child == id))
         .unwrap_or(0);
 
-    let scale = gui_scale.max(0.5);
-    let margin = 16.0 * scale;
-
-    let panel_w = (screen_w * 0.72)
-        .min(560.0 * scale)
-        .min((screen_w - margin * 2.0).max(1.0));
-
-    let panel_h = (screen_h * 0.80)
-        .min(440.0 * scale)
-        .min((screen_h - margin * 2.0).max(1.0));
-
-    let panel_x = (screen_w - panel_w) * 0.5;
-    let panel_y = (screen_h - panel_h) * 0.5;
-
-    let pad = 14.0 * scale;
-    let row_h = 18.0 * scale;
-
-    let rows_y = panel_y + 58.0 * scale;
-    let footer_h = 30.0 * scale;
-    let footer_y = panel_y + panel_h - footer_h;
-
-    let visible_rows = ((footer_y - rows_y) / row_h)
-        .floor()
-        .max(1.0) as usize;
-
     let visible_range = ui.navigation.visible_range(
         children.len(),
         selected_index,
         visible_rows,
     );
 
-    // Blurred and dimmed background.
-    elements.push(MenuElement::BlurBackground);
+    // -------------------------------------------------------------
+    // Full-screen background
+    // -------------------------------------------------------------
 
-    elements.push(MenuElement::Rect {
-        x: 0.0,
-        y: 0.0,
-        w: screen_w,
-        h: screen_h,
-        corner_radius: 0.0,
-        color: COLOR_DIM,
-    });
+    elements.push(rect(
+        0.0,
+        0.0,
+        screen_w,
+        screen_h,
+        BG,
+    ));
 
-    // Main panel.
-    elements.push(MenuElement::Rect {
-        x: panel_x,
-        y: panel_y,
-        w: panel_w,
-        h: panel_h,
-        corner_radius: 6.0 * scale,
-        color: COLOR_BACKGROUND,
-    });
+    // -------------------------------------------------------------
+    // Header / namespace
+    // -------------------------------------------------------------
 
-    // Header.
-    elements.push(MenuElement::Text {
-        x: panel_x + pad,
-        y: panel_y + 12.0 * scale,
-        text: "HCK".to_owned(),
-        scale: 12.0 * scale,
-        color: COLOR_HEADER,
-        centered: false,
-    });
+    push_text(
+        elements,
+        margin,
+        8.0 * SCALE,
+        "HCK".to_owned(),
+        FONT_SIZE,
+        ACCENT,
+    );
 
-    elements.push(MenuElement::Text {
-        x: panel_x + panel_w - pad,
-        y: panel_y + 14.0 * scale,
-        text: "F8  Close".to_owned(),
-        scale: 7.0 * scale,
-        color: COLOR_MUTED,
-        centered: false,
-    });
-
-    // Current namespace breadcrumb.
     let breadcrumb = path
         .iter()
         .filter_map(|id| resolver.resolve(manager, *id).ok())
@@ -127,21 +115,33 @@ pub fn build(
         .collect::<Vec<_>>()
         .join(" / ");
 
-    elements.push(MenuElement::Text {
-        x: panel_x + pad,
-        y: panel_y + 36.0 * scale,
-        text: breadcrumb,
-        scale: 8.0 * scale,
-        color: COLOR_MUTED,
-        centered: false,
-    });
+    push_text(
+        elements,
+        margin + 40.0 * SCALE,
+        8.0 * SCALE,
+        breadcrumb,
+        FONT_SIZE,
+        TEXT,
+    );
 
-    // Current namespace children.
+    // Header separator.
+    elements.push(rect(
+        0.0,
+        header_height - SCALE,
+        screen_w,
+        SCALE,
+        STATUS_BG,
+    ));
+
+    // -------------------------------------------------------------
+    // Main canvas
+    // -------------------------------------------------------------
+
     elements.push(MenuElement::ScissorPush {
-        x: panel_x,
-        y: rows_y,
-        w: panel_w,
-        h: (footer_y - rows_y).max(0.0),
+        x: 0.0,
+        y: canvas_y,
+        w: screen_w,
+        h: available_height,
     });
 
     for index in visible_range {
@@ -151,40 +151,41 @@ pub fn build(
             continue;
         };
 
-        let row_y = rows_y + (index - ui.navigation.scroll) as f32 * row_h;
+        let row_y = canvas_y
+            + (index - ui.navigation.scroll) as f32 * row_height;
+
         let is_selected = selected == Some(id);
 
         if is_selected {
-            elements.push(MenuElement::Rect {
-                x: panel_x + 5.0 * scale,
-                y: row_y,
-                w: panel_w - 10.0 * scale,
-                h: row_h,
-                corner_radius: 3.0 * scale,
-                color: COLOR_SELECTED,
-            });
+            elements.push(rect(
+                0.0,
+                row_y,
+                screen_w,
+                row_height,
+                SELECTION_BG,
+            ));
+
+            // Left-side marker belongs to the selected row.
+            elements.push(rect(
+                0.0,
+                row_y,
+                2.0 * SCALE,
+                row_height,
+                ACCENT,
+            ));
         }
 
-        let name = if view.has_children {
-            format!("{}  ›", view.name)
-        } else {
-            view.name.to_owned()
-        };
+        let prefix = if is_selected { "> " } else { "  " };
+        let suffix = if view.has_children { "  >" } else { "" };
 
-        let name_color = if is_selected {
-            COLOR_TEXT
-        } else {
-            COLOR_MUTED
-        };
-
-        elements.push(MenuElement::Text {
-            x: panel_x + pad,
-            y: row_y + 4.0 * scale,
-            text: name,
-            scale: 8.0 * scale,
-            color: name_color,
-            centered: false,
-        });
+        push_text(
+            elements,
+            margin,
+            row_y + 4.0 * SCALE,
+            format!("{prefix}{}{suffix}", view.name),
+            FONT_SIZE,
+            if is_selected { TEXT } else { MUTED },
+        );
 
         if let Some(value) = format_value(
             &resolver,
@@ -193,52 +194,147 @@ pub fn build(
             view.kind,
             view.value,
         ) {
-            elements.push(MenuElement::Text {
-                x: panel_x + panel_w * 0.68,
-                y: row_y + 4.0 * scale,
-                text: value,
-                scale: 8.0 * scale,
-                color: COLOR_VALUE,
-                centered: false,
-            });
+            push_text(
+                elements,
+                screen_w * 0.72,
+                row_y + 4.0 * SCALE,
+                value,
+                FONT_SIZE,
+                VALUE,
+            );
         }
     }
 
     elements.push(MenuElement::ScissorPop);
 
-    // Footer/status bar.
-    elements.push(MenuElement::Rect {
-        x: panel_x,
-        y: footer_y,
-        w: panel_w,
-        h: footer_h,
-        corner_radius: 0.0,
-        color: [0.0, 0.0, 0.0, 0.20],
-    });
+    // -------------------------------------------------------------
+    // Status bar / modeline
+    // -------------------------------------------------------------
 
-    let selected_position = if children.is_empty() {
+    elements.push(rect(
+        0.0,
+        status_y,
+        screen_w,
+        status_height,
+        STATUS_BG,
+    ));
+
+    // Vertical accent belongs to the status bar.
+    elements.push(rect(
+        0.0,
+        status_y,
+        2.0 * SCALE,
+        status_height,
+        ACCENT,
+    ));
+
+    let position = if children.is_empty() {
         "0/0".to_owned()
     } else {
         format!("{}/{}", selected_index + 1, children.len())
     };
 
-    let status = format!(
-        "NORMAL  {selected_position}   j/k Select   h Back   l/Enter Open   Space Toggle   Esc Close"
+    let selected_name = selected
+        .and_then(|id| resolver.resolve(manager, id).ok())
+        .map_or("", |view| view.name);
+
+    push_text(
+        elements,
+        margin,
+        status_y + 4.0 * SCALE,
+        "NORMAL".to_owned(),
+        FONT_SIZE,
+        [0.70, 0.84, 1.0, 1.0],
     );
 
-    elements.push(MenuElement::Text {
-        x: panel_x + pad,
-        y: footer_y + 10.0 * scale,
-        text: status,
-        scale: 7.0 * scale,
-        color: COLOR_MUTED,
+    push_text(
+        elements,
+        margin + 58.0 * SCALE,
+        status_y + 4.0 * SCALE,
+        format!("Modules | {selected_name}"),
+        FONT_SIZE,
+        TEXT,
+    );
+
+    push_text(
+        elements,
+        screen_w - margin - 32.0 * SCALE,
+        status_y + 4.0 * SCALE,
+        position,
+        FONT_SIZE,
+        MUTED,
+    );
+
+    // -------------------------------------------------------------
+    // Message bar / minibuffer position
+    // -------------------------------------------------------------
+
+    elements.push(rect(
+        0.0,
+        message_y,
+        screen_w,
+        message_height,
+        MESSAGE_BG,
+    ));
+
+    // No prompt marker and no cursor unless an actual prompt is active.
+    if !ui.message().is_empty() {
+        push_text(
+            elements,
+            margin,
+            message_y + 5.0 * SCALE,
+            ui.message().to_owned(),
+            FONT_SIZE,
+            MUTED,
+        );
+    }
+}
+
+fn rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [f32; 4],
+) -> MenuElement {
+    MenuElement::Rect {
+        x,
+        y,
+        w,
+        h,
+        corner_radius: 0.0,
+        color,
+    }
+}
+
+/// Renders all HCK text using its dedicated font.
+///
+/// This requires the `ttf-fonts` Cargo feature and a loaded
+/// `hck:default` font resource.
+fn push_text(
+    elements: &mut Vec<MenuElement>,
+    x: f32,
+    y: f32,
+    text: String,
+    scale: f32,
+    color: [f32; 4],
+) {
+    let mut span = TextSpan::new(text, color);
+
+    span.font = Some("hck:default".to_owned());
+
+    // TextSpans normally draws Minecraft-style shadows. We don't want them.
+    span.shadow_color = Some([0.0, 0.0, 0.0, 0.0]);
+
+    elements.push(MenuElement::TextSpans {
+        x,
+        y,
+        spans: vec![span],
+        scale,
         centered: false,
     });
 }
 
-/// Converts an actual object value into its display representation.
-///
-/// This is a presentation operation only. It does not store text.
 fn format_value(
     resolver: &ObjectResolver,
     manager: &ModuleManager,
@@ -283,9 +379,7 @@ fn format_value(
             Some(format!("{} selected", values.len()))
         }
 
-        ObjectValue::String(value) => {
-            Some(value.to_owned())
-        }
+        ObjectValue::String(value) => Some(value.to_owned()),
 
         ObjectValue::ChoiceSelected(selected) => {
             Some(if selected { "[x]" } else { "[ ]" }.to_owned())
@@ -293,30 +387,27 @@ fn format_value(
     }
 }
 
-/// Resolves the display name of a selected enum choice.
 fn choice_name(
     resolver: &ObjectResolver,
     manager: &ModuleManager,
     setting: ObjectId,
     choice: ChoiceId,
 ) -> Option<String> {
-    let children = resolver.children(manager, setting).ok()?;
-
-    children.into_iter().find_map(|id| {
-        match id {
+    resolver
+        .children(manager, setting)
+        .ok()?
+        .into_iter()
+        .find_map(|id| match id {
             ObjectId::Choice {
                 choice: current,
                 ..
-            } if current == choice => {
-                resolver
-                    .resolve(manager, id)
-                    .ok()
-                    .map(|view| view.name.to_owned())
-            }
+            } if current == choice => resolver
+                .resolve(manager, id)
+                .ok()
+                .map(|view| view.name.to_owned()),
 
             _ => None,
-        }
-    })
+        })
 }
 
 fn format_float(value: f32) -> String {

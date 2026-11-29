@@ -44,6 +44,7 @@ impl ModuleState {
 pub enum ModuleInitError {
     DuplicateModule(ModuleId),
     InvalidSettings(SettingError),
+    //InvalidSettings(()),
 }
 
 /// Owns all runtime module states.
