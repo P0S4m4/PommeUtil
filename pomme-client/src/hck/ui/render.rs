@@ -28,7 +28,8 @@ const VALUE: [f32; 4] = [0.63, 0.84, 0.72, 1.0];
 
 const SCALE: f32 = 1.0;
 const FONT_SIZE: f32 = 12.0;
-const ROW_HEIGHT: f32 = 24.0;
+const FONT_SCALE: f32 = 8.0;
+const ROW_HEIGHT: f32 = 18.0;
 
 /// Builds the full-screen HCK overlay.
 ///
@@ -99,15 +100,6 @@ pub fn build(
     // Header / namespace
     // -------------------------------------------------------------
 
-    push_text(
-        elements,
-        margin,
-        8.0 * SCALE,
-        "HCK".to_owned(),
-        FONT_SIZE,
-        ACCENT,
-    );
-
     let breadcrumb = path
         .iter()
         .filter_map(|id| resolver.resolve(manager, *id).ok())
@@ -115,14 +107,16 @@ pub fn build(
         .collect::<Vec<_>>()
         .join(" / ");
 
-    push_text(
-        elements,
-        margin + 40.0 * SCALE,
-        8.0 * SCALE,
-        breadcrumb,
-        FONT_SIZE,
-        TEXT,
-    );
+push_spans(
+    elements,
+    margin,
+    8.0,
+    vec![
+        make_span("HCK", ACCENT),
+        make_span("  ", MUTED),
+        make_span(breadcrumb, TEXT),
+    ],
+);
 
     // Header separator.
     elements.push(rect(
@@ -181,9 +175,9 @@ pub fn build(
         push_text(
             elements,
             margin,
-            row_y + 4.0 * SCALE,
+            row_y + 3.0,
             format!("{prefix}{}{suffix}", view.name),
-            FONT_SIZE,
+            FONT_SCALE,
             if is_selected { TEXT } else { MUTED },
         );
 
@@ -197,9 +191,9 @@ pub fn build(
             push_text(
                 elements,
                 screen_w * 0.72,
-                row_y + 4.0 * SCALE,
+                row_y + 3.0,
                 value,
-                FONT_SIZE,
+                FONT_SCALE,
                 VALUE,
             );
         }
@@ -238,32 +232,27 @@ pub fn build(
         .and_then(|id| resolver.resolve(manager, id).ok())
         .map_or("", |view| view.name);
 
-    push_text(
-        elements,
-        margin,
-        status_y + 4.0 * SCALE,
-        "NORMAL".to_owned(),
-        FONT_SIZE,
-        [0.70, 0.84, 1.0, 1.0],
-    );
-
-    push_text(
-        elements,
-        margin + 58.0 * SCALE,
-        status_y + 4.0 * SCALE,
-        format!("Modules | {selected_name}"),
-        FONT_SIZE,
-        TEXT,
-    );
-
-    push_text(
-        elements,
-        screen_w - margin - 32.0 * SCALE,
-        status_y + 4.0 * SCALE,
-        position,
-        FONT_SIZE,
-        MUTED,
-    );
+push_spans(
+    elements,
+    margin,
+    status_y + 4.0,
+    vec![
+        make_span(
+            "NORMAL",
+            [0.70, 0.84, 1.0, 1.0],
+        ),
+        make_span("  ", TEXT),
+        make_span("Modules", TEXT),
+        make_span(
+            format!("  {selected_name}"),
+            MUTED,
+        ),
+        make_span(
+            format!("  {position}"),
+            VALUE,
+        ),
+    ],
+);
 
     // -------------------------------------------------------------
     // Message bar / minibuffer position
@@ -422,4 +411,31 @@ fn format_float(value: f32) -> String {
     }
 
     result
+}
+
+fn make_span(
+    text: impl Into<String>,
+    color: [f32; 4],
+) -> TextSpan {
+    let mut span = TextSpan::new(text.into(), color);
+
+    span.font = Some("hck:default".to_owned());
+    span.shadow_color = Some([0.0, 0.0, 0.0, 0.0]);
+
+    span
+}
+
+fn push_spans(
+    elements: &mut Vec<MenuElement>,
+    x: f32,
+    y: f32,
+    spans: Vec<TextSpan>,
+) {
+    elements.push(MenuElement::TextSpans {
+        x,
+        y,
+        spans,
+        scale: FONT_SCALE,
+        centered: false,
+    });
 }
