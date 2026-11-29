@@ -217,6 +217,8 @@ pub struct EntityRenderInfo {
     pub head_y_offset: f32,
     pub head_x_rot_deg_override: Option<f32>,
     pub has_red_overlay: bool,
+    /// `LivingEntityRenderer.getWhiteOverlayProgress`.
+    pub white_overlay_progress: f32,
     pub rowing_time_left: f32,
     pub rowing_time_right: f32,
     pub death_time: f32,
@@ -348,6 +350,7 @@ impl Default for EntityRenderInfo {
             head_y_offset: 0.0,
             head_x_rot_deg_override: None,
             has_red_overlay: false,
+            white_overlay_progress: 0.0,
             rowing_time_left: 0.0,
             rowing_time_right: 0.0,
             death_time: 0.0,
@@ -668,7 +671,7 @@ fn expected_variant_count(kind: EntityKind) -> Option<usize> {
 /// Vanilla `OverlayTexture` hurt pixel (ARGB 0xB2FF0000): rgb is the overlay
 /// color, `a` is how much of the base color survives the mix.
 const HURT_OVERLAY: [f32; 4] = [1.0, 0.0, 0.0, 178.0 / 255.0];
-const NO_OVERLAY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+pub(crate) const NO_OVERLAY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 pub(super) const ENTITY_ALPHA_CUTOFF: f32 = 0.5;
 pub(crate) const ARMOR_ALPHA_CUTOFF: f32 = 0.1;
 
@@ -3435,7 +3438,8 @@ impl EntityRenderer {
                     .entry
                     .base_variant(v.info.is_baby, self.effective_variant_index(v.info));
                 let texture_set = self.player_texture_set(v.info, base.texture_set);
-                let member = (vi, v.info.base_tint, hurt_color(v.info), [0.0, 0.0]);
+                let overlay = overlay_color(v.info, v.info.white_overlay_progress);
+                let member = (vi, v.info.base_tint, overlay, [0.0, 0.0]);
                 match body_route(v.info) {
                     Route::Draw if base.overlay_kind == OverlayKind::OpaqueCulled => {
                         culled.add(base, texture_set, member);
@@ -3472,7 +3476,7 @@ impl EntityRenderer {
                         _ => continue,
                     };
                     if let Some(tint) = v.info.overlay_tints[slot] {
-                        let member = (vi, tint, hurt_color(v.info), [0.0, 0.0]);
+                        let member = (vi, tint, overlay_color(v.info, 0.0), [0.0, 0.0]);
                         add_layer(v.info, overlay, member, group, &mut outline_only);
                     }
                 }
@@ -4021,7 +4025,7 @@ fn collect_overlays<'a>(
         // The body layer flashes red with the entity (vanilla passes the hurt
         // overlay coords); the emissive eyes/swirl layers never do.
         let overlay_color = if kind == OverlayKind::BodyTranslucent {
-            hurt_color(v.info)
+            overlay_color(v.info, 0.0)
         } else {
             NO_OVERLAY
         };
@@ -4051,12 +4055,23 @@ fn swirl_offset(kind: EntityKind, t: f32) -> [f32; 2] {
     [x % 1.0, t * 0.01 % 1.0]
 }
 
-fn hurt_color(info: &EntityRenderInfo) -> [f32; 4] {
+/// `LivingEntityRenderer.getOverlayCoords` read from `OverlayTexture`: the
+/// hurt row's red, else the white row at `white_overlay_progress`, which only
+/// the base model passes; its layers pass 0.
+fn overlay_color(info: &EntityRenderInfo, white_overlay_progress: f32) -> [f32; 4] {
     if info.has_red_overlay {
         HURT_OVERLAY
     } else {
-        NO_OVERLAY
+        white_overlay(white_overlay_progress)
     }
+}
+
+/// `OverlayTexture`'s white row at `u(progress)`: how much of the base colour
+/// survives the white.
+pub(crate) fn white_overlay(progress: f32) -> [f32; 4] {
+    let u = (progress * 15.0) as i32;
+    let survives = ((1.0 - u as f32 / 15.0 * 0.75) * 255.0) as i32;
+    [1.0, 1.0, 1.0, survives as f32 / 255.0]
 }
 
 const ANIM_MARGIN: f32 = 0.5;
@@ -4067,27 +4082,7 @@ const PLAYER_MODEL_SCALE: f32 = 0.9375;
 /// spectator's camera on the entity it spectates.
 pub(crate) fn standing_eye_height(kind: EntityKind, is_baby: bool) -> f32 {
     match kind {
-        EntityKind::Villager if is_baby => 0.63,
-        // Explicit `BABY_DIMENSIONS` eye heights.
-        EntityKind::Fox | EntityKind::PolarBear if is_baby => 0.34375,
-        EntityKind::Panda if is_baby => 0.28125,
-        EntityKind::Armadillo if is_baby => 0.21875,
-        EntityKind::Goat if is_baby => 0.59375,
-        EntityKind::HappyGhast if is_baby => 0.46875,
-        EntityKind::Axolotl | EntityKind::Dolphin if is_baby => 0.09375,
-        EntityKind::Mooshroom if is_baby => 0.69,
-        EntityKind::ArmorStand if is_baby => 0.9875,
-        // Explicit `eyeHeight`s, halved; the 0.85 ratio would miss them.
-        EntityKind::Sniffer
-        | EntityKind::Bee
-        | EntityKind::Parrot
-        | EntityKind::Llama
-        | EntityKind::TraderLlama
-            if is_baby =>
-        {
-            dimensions::EntityDimensions::eye_height(kind) * 0.5
-        }
-        _ if is_baby => entity_bounds(kind, is_baby).1 * dimensions::DEFAULT_EYE_HEIGHT_RATIO,
+        _ if is_baby => dimensions::EntityDimensions::baby_eye_height(kind),
         _ => dimensions::EntityDimensions::eye_height(kind),
     }
 }
@@ -4095,21 +4090,6 @@ pub(crate) fn standing_eye_height(kind: EntityKind, is_baby: bool) -> f32 {
 /// Vanilla (width, height) hitbox per supported mob, scaled for babies; used to
 /// build the cull bounding sphere.
 pub(crate) fn entity_bounds(kind: EntityKind, is_baby: bool) -> (f32, f32) {
-    // Vanilla babies declare explicit BABY_DIMENSIONS rather than a scale;
-    // list kinds whose constant isn't the half-scale the fallback below
-    // assumes. Every new baby mob must be checked against its class.
-    if is_baby {
-        match kind {
-            EntityKind::Chicken => return (0.3, 0.4),
-            EntityKind::Rabbit => return (0.24, 0.4),
-            EntityKind::Zombie
-            | EntityKind::Husk
-            | EntityKind::Drowned
-            | EntityKind::ZombieVillager
-            | EntityKind::Villager => return (0.49, 0.98),
-            _ => {}
-        }
-    }
     let (w, h) = match kind {
         EntityKind::Pig => (0.9, 0.9),
         EntityKind::Cow => (0.9, 1.4),
@@ -4129,20 +4109,11 @@ pub(crate) fn entity_bounds(kind: EntityKind, is_baby: bool) -> (f32, f32) {
         EntityKind::Wolf => (0.6, 0.85),
         EntityKind::Cat | EntityKind::Ocelot => (0.6, 0.7),
         EntityKind::Rabbit => (0.49, 0.6),
-        // Horse babies scale 0.7 since 26.1 (`Horse.BABY_DIMENSIONS`; 1.21.x
-        // halved, harmless for the cull sphere); donkey/mule babies are the
-        // generic half scale.
-        EntityKind::Horse | EntityKind::SkeletonHorse | EntityKind::ZombieHorse if is_baby => {
-            return (1.3964844 * 0.7, 1.6 * 0.7);
-        }
         EntityKind::Horse
         | EntityKind::Mule
         | EntityKind::SkeletonHorse
         | EntityKind::ZombieHorse => (1.3964844, 1.6),
         EntityKind::Donkey => (1.3964844, 1.5),
-        // Baby squid dimensions are an explicit 0.5x0.5 in vanilla, not the
-        // generic half scale.
-        EntityKind::Squid | EntityKind::GlowSquid if is_baby => return (0.5, 0.5),
         EntityKind::Squid | EntityKind::GlowSquid => (0.8, 0.8),
         EntityKind::Bat => (0.5, 0.9),
         EntityKind::Sniffer => (1.9, 1.75),
@@ -4159,7 +4130,8 @@ pub(crate) fn entity_bounds(kind: EntityKind, is_baby: bool) -> (f32, f32) {
         }
     };
     if is_baby {
-        crate::entity::baby_dimensions(kind, w, h)
+        let baby = dimensions::EntityDimensions::scalable(w, h).baby(kind);
+        (baby.width, baby.height)
     } else {
         (w, h)
     }
@@ -4682,6 +4654,26 @@ mod tests {
     use pomme_registry::builtin::EntityKind;
 
     use super::{EntityRenderInfo, EntityRenderer, FallFlyingPose, PLAYER_MODEL_SCALE};
+
+    #[test]
+    fn the_overlay_reads_the_hurt_row_then_the_white_row() {
+        let info = |hurt| EntityRenderInfo {
+            has_red_overlay: hurt,
+            ..EntityRenderInfo::default()
+        };
+        // No white overlay leaves the base colour whole.
+        assert_eq!(
+            super::overlay_color(&info(false), 0.0),
+            [1.0, 1.0, 1.0, 1.0]
+        );
+        // `OverlayTexture`'s u 15: a quarter of the base colour survives.
+        assert_eq!(
+            super::overlay_color(&info(false), 1.0),
+            [1.0, 1.0, 1.0, 63.0 / 255.0]
+        );
+        // The hurt row is red whatever the white overlay's progress.
+        assert_eq!(super::overlay_color(&info(true), 1.0), super::HURT_OVERLAY);
+    }
 
     #[test]
     fn player_matrix_applies_vanilla_avatar_scale() {

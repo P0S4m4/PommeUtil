@@ -70,6 +70,8 @@ pub enum MetaValue {
     /// `Direction.get3DDataValue`.
     Direction(u32),
     OptionalUnsignedInt(Option<u32>),
+    /// A state id in the connection's version.
+    BlockState(u32),
 }
 
 /// `ArmorStand`'s synced client flags and poses, and its last hit.
@@ -986,6 +988,7 @@ pub struct LivingEntity {
     pub left_handed: bool,
     /// Creeper charged/powered flag — shows the blue aura overlay.
     pub powered: bool,
+    pub creeper: CreeperSwell,
     /// Arm-swing animation timer, counts down from `SWING_DURATION` to 0
     /// (driven by the server `Animate` packet). Drives the zombie attack
     /// swing.
@@ -1011,23 +1014,46 @@ pub struct LivingEntity {
     interp_head_y_rot_steps: i32,
 }
 
-/// A baby's (width, height) from the adult's: vanilla `BABY_DIMENSIONS`,
-/// explicit or scaled, else the generic half scale.
-// TODO: 26.x sizes most babies itself (a `BABY_DIMENSIONS` on the zombies,
-// cows, pigs, villagers and others, e.g. `Zombie`'s 0.49 by 0.98) rather
-// than halving the adult; only the ones below are ported.
-pub(crate) fn baby_dimensions(kind: EntityKind, width: f32, height: f32) -> (f32, f32) {
-    let scale = match kind {
-        EntityKind::Squid | EntityKind::GlowSquid => return (0.5, 0.5),
-        EntityKind::Goat => return (0.45, 0.65),
-        EntityKind::Armadillo | EntityKind::Fox => 0.6,
-        // Their `getAgeScale`.
-        EntityKind::Dolphin => 0.65,
-        EntityKind::Turtle => 0.3,
-        EntityKind::HappyGhast => 0.2375,
-        _ => 0.5,
-    };
-    (width * scale, height * scale)
+/// Vanilla `Creeper`'s swell, which the client ticks itself from the synced
+/// `DATA_SWELL_DIR` and `DATA_IS_IGNITED`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CreeperSwell {
+    pub dir: i32,
+    pub ignited: bool,
+    swell: i32,
+    old_swell: i32,
+}
+
+impl Default for CreeperSwell {
+    fn default() -> Self {
+        Self {
+            dir: -1,
+            ignited: false,
+            swell: 0,
+            old_swell: 0,
+        }
+    }
+}
+
+impl CreeperSwell {
+    /// `Creeper.maxSwell`: the default, as the client never learns a
+    /// creeper's `Fuse`.
+    const MAX: i32 = 30;
+
+    /// `Creeper.tick` while the creeper is alive.
+    fn tick(&mut self) {
+        self.old_swell = self.swell;
+        if self.ignited {
+            self.dir = 1;
+        }
+        self.swell = (self.swell + self.dir).clamp(0, Self::MAX);
+    }
+
+    /// `Creeper.getSwelling`.
+    pub fn swelling(&self, partial_tick: f32) -> f32 {
+        let swell = self.old_swell as f32 + partial_tick * (self.swell - self.old_swell) as f32;
+        swell / (Self::MAX - 2) as f32
+    }
 }
 
 pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimensions {
@@ -1043,7 +1069,7 @@ pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimension
         dims.height -= 0.4;
     }
     if entity.is_baby {
-        (dims.width, dims.height) = baby_dimensions(entity.entity_type, dims.width, dims.height);
+        dims = dims.baby(entity.entity_type);
     }
     dims.height *= entity.stand_height_scale();
     // TODO: `Goat.getDefaultDimensions` scales by 0.7 in `Pose.LONG_JUMPING`;
@@ -1269,6 +1295,7 @@ impl LivingEntity {
             no_ai: false,
             left_handed: false,
             powered: false,
+            creeper: CreeperSwell::default(),
             swing_time: 0,
             flapping: 1.0,
             target_squish: 0.0,
@@ -1812,6 +1839,7 @@ impl LivingEntity {
                 self.stand_anim = (self.stand_anim + step).clamp(0.0, 6.0);
             }
             EntityKind::Slime => self.tick_squish(),
+            EntityKind::Creeper if self.health > 0.0 => self.creeper.tick(),
             EntityKind::SulfurCube => {
                 if self.sulfur_fuse > 0 {
                     self.sulfur_fuse -= 1;
@@ -2394,7 +2422,9 @@ impl EntityStore {
                 entity.wool_color = Some(w & 0x0F);
                 entity.is_sheared = w & 0x10 != 0;
             }
+            (EntityKind::Creeper, 16, Int(dir)) => entity.creeper.dir = dir,
             (EntityKind::Creeper, 17, Bool(b)) => entity.powered = b,
+            (EntityKind::Creeper, 18, Bool(b)) => entity.creeper.ignited = b,
             (EntityKind::Enderman, 17, Bool(b)) => entity.is_creepy = b,
             // Zombie-family underwater conversion / zombie villager curing.
             (EntityKind::Zombie | EntityKind::Husk | EntityKind::Drowned, 18, Bool(b))
@@ -3124,6 +3154,31 @@ mod tests {
     use pomme_registry::builtin::ItemKind;
 
     use super::*;
+
+    #[test]
+    fn a_lit_creeper_swells_for_thirty_ticks_and_an_unlit_one_shrinks_back() {
+        let mut swell = CreeperSwell::default();
+        swell.tick();
+        assert_eq!(swell.swelling(1.0), 0.0);
+        swell.ignited = true;
+        for _ in 0..14 {
+            swell.tick();
+        }
+        assert_eq!(swell.swelling(1.0), 14.0 / 28.0);
+        assert_eq!(swell.swelling(0.5), 13.5 / 28.0);
+        for _ in 0..40 {
+            swell.tick();
+        }
+        // Capped at `maxSwell`, past the 28 the renderer scales by.
+        assert_eq!(swell.swelling(1.0), 30.0 / 28.0);
+
+        swell.ignited = false;
+        swell.dir = -1;
+        for _ in 0..40 {
+            swell.tick();
+        }
+        assert_eq!(swell.swelling(1.0), 0.0);
+    }
 
     #[test]
     fn the_body_turns_toward_a_sideways_walk() {

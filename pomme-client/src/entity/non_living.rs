@@ -94,7 +94,11 @@ pub fn is_non_living(kind: EntityKind) -> bool {
         || is_item_frame(kind)
         || matches!(
             kind,
-            EntityKind::FireworkRocket | EntityKind::ExperienceOrb | EntityKind::Painting
+            EntityKind::FireworkRocket
+                | EntityKind::ExperienceOrb
+                | EntityKind::Painting
+                | EntityKind::Tnt
+                | EntityKind::FallingBlock
         )
 }
 
@@ -175,6 +179,14 @@ pub struct NonLivingEntity {
     pub painting: Option<PaintingShape>,
     /// `ItemFrame.DATA_ROTATION`, 0..7.
     pub frame_rotation: i32,
+    // Lit TNT and falling blocks.
+    /// `PrimedTnt.DATA_FUSE_ID`, in ticks.
+    pub fuse: i32,
+    /// The state id it shows: `PrimedTnt.DATA_BLOCK_STATE_ID` (`None` for
+    /// its default, TNT's own) or a falling block's spawn data.
+    pub block_state: Option<u32>,
+    /// `FallingBlockEntity.getStartPos`: where it spawned.
+    pub start_pos: BlockPos,
 }
 
 impl NonLivingEntity {
@@ -233,6 +245,9 @@ impl NonLivingEntity {
             direction: Direction::South,
             painting: None,
             frame_rotation: 0,
+            fuse: 80,
+            block_state: None,
+            start_pos: BlockPos::new(0, 0, 0),
         }
     }
 
@@ -544,6 +559,10 @@ impl NonLivingStore {
         if entity.is_hanging() {
             entity.block_pos = BlockPos::containing(*position);
             entity.set_direction(Direction::from_3d(data));
+        } else if kind == EntityKind::FallingBlock {
+            // `FallingBlockEntity.recreateFromPacket`.
+            entity.block_state = Some(data as u32);
+            entity.start_pos = BlockPos::containing(*position);
         } else if kind == EntityKind::ExperienceOrb {
             // Native servers send 0 here and the value as data; the
             // translation carries an older wire's `add_experience_orb`
@@ -662,6 +681,10 @@ impl NonLivingStore {
             }
             // `ItemFrame.DATA_ROTATION`.
             (10, MetaValue::Int(rotation)) if is_item_frame(e.kind) => e.frame_rotation = rotation,
+            (8, MetaValue::Int(fuse)) if e.kind == EntityKind::Tnt => e.fuse = fuse,
+            (9, MetaValue::BlockState(state)) if e.kind == EntityKind::Tnt => {
+                e.block_state = Some(state);
+            }
             _ => {}
         }
     }
@@ -714,7 +737,8 @@ impl NonLivingStore {
         Some(start)
     }
 
-    /// The client tick; returns the ids it discarded (a returned trident).
+    /// The client tick; returns the ids it discarded (a returned trident,
+    /// spent TNT, a falling block of air).
     pub fn tick(&mut self, world: &TickWorld<'_>) -> Vec<i32> {
         let mut discarded = Vec::new();
         self.entities.retain(|&id, e| {
@@ -732,13 +756,24 @@ impl NonLivingStore {
                 e.interpolation = (steps > 1).then_some((target, steps - 1));
             }
             e.tick_count += 1;
-            let alive = !is_arrow(e.kind) || tick_arrow(e, id, world);
-            match e.kind {
-                kind if thrown_item_style(kind).is_some() => tick_thrown(e, id, world),
-                EntityKind::FireworkRocket => tick_firework(e, world),
-                EntityKind::ExperienceOrb => tick_orb(e, world),
-                _ => {}
-            }
+            let alive = match e.kind {
+                kind if is_arrow(kind) => tick_arrow(e, id, world),
+                EntityKind::Tnt => tick_tnt(e, world),
+                EntityKind::FallingBlock => tick_falling_block(e, world),
+                kind if thrown_item_style(kind).is_some() => {
+                    tick_thrown(e, id, world);
+                    true
+                }
+                EntityKind::FireworkRocket => {
+                    tick_firework(e, world);
+                    true
+                }
+                EntityKind::ExperienceOrb => {
+                    tick_orb(e, world);
+                    true
+                }
+                _ => true,
+            };
             // An arrow clears it in `tick_arrow`, which a stuck one skips.
             if !is_arrow(e.kind) {
                 e.first_tick = false;
@@ -1224,6 +1259,80 @@ fn move_with_collision(
     )
 }
 
+/// `Entity.move(SELF)` along the entity's velocity for one `size` wide and
+/// tall, which the client doesn't own.
+fn move_self(e: &mut NonLivingEntity, world: &TickWorld<'_>, size: f64) {
+    let movement = e.velocity;
+    let (delta, _) = move_with_collision(e, world, size, movement);
+    e.position += delta;
+    if let Some((target, steps)) = e.interpolation {
+        // `AbstractInterpolationHandler.applyPredictedMovement`.
+        e.interpolation = Some((target + delta, steps));
+    }
+    // `Entity.move`, whose `delta` is the asked movement (`movement` here):
+    // the vertical state only updates when it asked to move vertically, as
+    // the client isn't authoritative.
+    let moved_vertically = movement.y.abs() > 0.0;
+    if moved_vertically {
+        e.vertical_collision = delta.y != movement.y;
+        e.vertical_collision_below = e.vertical_collision && movement.y < 0.0;
+        e.on_ground = e.vertical_collision_below;
+    }
+    let (x_collision, z_collision) = horizontal_collisions(movement, delta);
+    // `restituteMovementAfterCollisions`: neither bounces off walls.
+    // TODO: a bouncy block's restitution (`getBlockBounciness`) under it.
+    if moved_vertically && e.vertical_collision || x_collision || z_collision {
+        if x_collision {
+            e.velocity.x = 0.0;
+        }
+        if z_collision {
+            e.velocity.z = 0.0;
+        }
+        if e.vertical_collision {
+            e.velocity.y = 0.0;
+        }
+    }
+}
+
+/// The fall lit TNT and falling blocks share: `applyGravity`, `move(SELF)`
+/// and the air drag.
+// TODO: `applyEffectsFromBlocks` between the move and the drag.
+fn fall(e: &mut NonLivingEntity, world: &TickWorld<'_>) {
+    if !e.no_gravity {
+        e.velocity.y -= 0.04;
+    }
+    move_self(e, world, f64::from(EntityDimensions::of(e.kind).width));
+    e.velocity *= f64::from(0.98f32);
+}
+
+/// `FallingBlockEntity.tick` as the client runs it: landing is the
+/// server's. False for a block of air, which it discards.
+fn tick_falling_block(e: &mut NonLivingEntity, world: &TickWorld<'_>) -> bool {
+    let table = world.block_state_table;
+    let state = e.block_state.and_then(|id| table.try_state(id));
+    if state.is_none_or(|state| table.block_state_data(state).is_air()) {
+        return false;
+    }
+    fall(e, world);
+    true
+}
+
+/// `PrimedTnt.tick` as the client runs it; false once the fuse is spent,
+/// when the client discards it.
+// TODO: its SMOKE particle each tick.
+fn tick_tnt(e: &mut NonLivingEntity, world: &TickWorld<'_>) -> bool {
+    fall(e, world);
+    if e.on_ground {
+        e.velocity *= DVec3::new(0.7, -0.5, 0.7);
+    }
+    e.fuse -= 1;
+    if e.fuse <= 0 {
+        return false;
+    }
+    update_in_water(e, world, true);
+    true
+}
+
 /// `ExperienceOrb.tick` as the client runs it: merging, unsticking and
 /// pickup are server-side.
 fn tick_orb(e: &mut NonLivingEntity, world: &TickWorld<'_>) {
@@ -1274,36 +1383,7 @@ fn tick_orb(e: &mut NonLivingEntity, world: &TickWorld<'_>) {
         e.velocity += crate::util::java_normalize(delta) * (power * power * 0.1);
     }
     let fall_speed = e.velocity.y;
-    let movement = e.velocity;
-    let (delta, _) = move_with_collision(e, world, SIZE, movement);
-    e.position += delta;
-    if let Some((target, steps)) = e.interpolation {
-        // `AbstractInterpolationHandler.applyPredictedMovement`.
-        e.interpolation = Some((target + delta, steps));
-    }
-    // `Entity.move`, whose `delta` is the asked movement (`movement` here):
-    // the vertical state only updates when it asked to move vertically, as
-    // the client isn't authoritative for an orb.
-    let moved_vertically = movement.y.abs() > 0.0;
-    if moved_vertically {
-        e.vertical_collision = delta.y != movement.y;
-        e.vertical_collision_below = e.vertical_collision && movement.y < 0.0;
-        e.on_ground = e.vertical_collision_below;
-    }
-    let (x_collision, z_collision) = horizontal_collisions(movement, delta);
-    // `restituteMovementAfterCollisions`: an orb doesn't bounce off walls.
-    // TODO: a bouncy block's restitution (`getBlockBounciness`) under it.
-    if moved_vertically && e.vertical_collision || x_collision || z_collision {
-        if x_collision {
-            e.velocity.x = 0.0;
-        }
-        if z_collision {
-            e.velocity.z = 0.0;
-        }
-        if e.vertical_collision {
-            e.velocity.y = 0.0;
-        }
-    }
+    move_self(e, world, SIZE);
     // TODO: per-block friction (ice, slime); vanilla multiplies by the block
     // below's, 0.6 by default.
     let friction = f64::from(if e.on_ground { 0.98f32 * 0.6 } else { 0.98 });
@@ -1318,6 +1398,63 @@ fn tick_orb(e: &mut NonLivingEntity, world: &TickWorld<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lit_tnt_falls_with_drag_and_settles_on_the_ground() {
+        let chunks = stone_at(0, 63, 0);
+        let world = quiet_world(&chunks);
+        let mut store = spawn(EntityKind::Tnt, DVec3::new(0.5, 64.5, 0.5), 0);
+        store.tick(&world);
+        let tnt = store.get(1).unwrap();
+        // Gravity moves it, then air drag slows it.
+        assert_eq!(tnt.position.y, 64.5 - 0.04);
+        assert_eq!(tnt.velocity.y, -0.04 * f64::from(0.98f32));
+        for _ in 0..20 {
+            store.tick(&world);
+        }
+        let tnt = store.get(1).unwrap();
+        assert_eq!(tnt.position.y, 64.0);
+        assert_eq!(tnt.velocity, DVec3::ZERO);
+    }
+
+    #[test]
+    fn a_falling_block_keeps_its_block_and_start_and_falls() {
+        let chunks = ChunkStore::with_origin_chunk();
+        let world = quiet_world(&chunks);
+        let sand = BlockStateTable::native().find_state("sand", &[]);
+        let at = DVec3::new(2.5, 70.0, 3.5);
+        let mut store = spawn(EntityKind::FallingBlock, at, i32::from(sand.id()));
+        let block = store.get(1).unwrap();
+        assert_eq!(block.block_state, Some(u32::from(sand.id())));
+        assert_eq!(block.start_pos, BlockPos::new(2, 70, 3));
+        assert!(store.tick(&world).is_empty());
+        let block = store.get(1).unwrap();
+        assert_eq!(block.position.y, 70.0 - 0.04);
+        assert_eq!(block.velocity.y, -0.04 * f64::from(0.98f32));
+    }
+
+    #[test]
+    fn a_falling_block_of_air_is_discarded() {
+        let chunks = ChunkStore::with_origin_chunk();
+        let world = quiet_world(&chunks);
+        let mut store = spawn(EntityKind::FallingBlock, DVec3::new(0.5, 70.0, 0.5), 0);
+        assert_eq!(store.tick(&world), [1]);
+    }
+
+    #[test]
+    fn lit_tnt_is_discarded_once_its_fuse_is_spent() {
+        let chunks = ChunkStore::with_origin_chunk();
+        let world = quiet_world(&chunks);
+        let mut store = spawn(EntityKind::Tnt, DVec3::new(0.5, 64.0, 0.5), 0);
+        assert_eq!(store.get(1).unwrap().fuse, 80);
+        store.apply_entity_data(1, 8, MetaValue::Int(2));
+        store.apply_entity_data(1, 9, MetaValue::BlockState(1));
+        assert_eq!(store.get(1).unwrap().block_state, Some(1));
+        assert!(store.tick(&world).is_empty());
+        assert_eq!(store.get(1).unwrap().fuse, 1);
+        assert_eq!(store.tick(&world), [1]);
+        assert!(!store.contains(1));
+    }
 
     /// The origin chunk with one stone block.
     fn stone_at(x: i32, y: i32, z: i32) -> ChunkStore {
