@@ -197,18 +197,6 @@ impl PromptState {
         })
     }
 
-    pub fn open_prompt(
-        &mut self,
-        manager: &ModuleManager,
-        target: ObjectId,
-        config: PromptConfig,
-    ) -> Result<(), PromptOpenError> {
-        let prompt = PromptState::open(manager, target, config)?;
-        self.prompt = Some(prompt);
-        self.message.clear();
-        Ok(())
-    }
-
     pub fn target(&self) -> ObjectId {
         self.target
     }
@@ -588,7 +576,7 @@ impl PromptState {
 
         // Numeric home-row input.
         if self.is_numeric()
-            && let Some(character) = numeric_input_character(key, self.numeric_base)
+            && let Some(character) = Self::numeric_input_character(key, self.numeric_base)
         {
             self.insert_numeric_character(character);
             return true;
@@ -967,7 +955,7 @@ impl PromptState {
             }
 
             SettingKind::String { default } => {
-                push_metadata_text(segments, *default);
+                push_metadata_text(segments, default.to_owned());
             }
 
             SettingKind::Choice { default, choices } => {

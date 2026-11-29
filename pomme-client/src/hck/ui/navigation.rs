@@ -1,7 +1,7 @@
 use winit::keyboard::KeyCode;
 
 use super::keymap::{self, Binding, BindingAction, BindingGroup, BindingTarget};
-use super::prompt::{PromptHint, PromptSegment, PromptState};
+use super::prompt::{PromptConfig, PromptHint, PromptOpenError, PromptSegment, PromptState};
 use crate::hck::ModuleManager;
 use crate::hck::objects::{ObjectId, ObjectKind, ObjectOperations, ObjectResolver};
 use crate::hck::settings::{SettingKind, SettingValue};
@@ -100,61 +100,57 @@ impl HckUiState {
         }
 
         // -------------------------------------------------------------
-// Active prompt
-// -------------------------------------------------------------
+        // Active prompt
+        // -------------------------------------------------------------
 
-if self.prompt.is_some() {
-    // Escape cancels the prompt, but leaves HCK open.
-    if key == KeyCode::Escape && !repeat {
-        self.prompt = None;
-        self.message.clear();
-        return false;
-    }
+        if self.prompt.is_some() {
+            // Escape cancels the prompt, but leaves HCK open.
+            if key == KeyCode::Escape && !repeat {
+                self.prompt = None;
+                self.message.clear();
+                return false;
+            }
 
-    // Alt+Space submits the current value.
-    if alt && !shift && key == keymap::PROMPT_SUBMIT.key && !repeat {
-        self.submit_prompt(manager);
-        return false;
-    }
+            // Alt+Space submits the current value.
+            if alt && !shift && key == keymap::PROMPT_SUBMIT.key && !repeat {
+                self.submit_prompt(manager);
+                return false;
+            }
 
-    // Alt+Q: backspace.
-    // Alt+Shift+Q: clear the entire input.
-    if alt && key == keymap::PROMPT_ERASE_LAST.key && !repeat {
-        let prompt = self.prompt.as_mut().unwrap();
+            // Alt+Q: backspace.
+            // Alt+Shift+Q: clear the entire input.
+            if alt && key == keymap::PROMPT_ERASE_LAST.key && !repeat {
+                let prompt = self.prompt.as_mut().unwrap();
 
-        if shift {
-            prompt.clear_input();
-        } else {
-            prompt.backspace();
+                if shift {
+                    prompt.clear_input();
+                } else {
+                    prompt.backspace();
+                }
+
+                return false;
+            }
+
+            // Shift+/ toggles prompt hints.
+            if !alt && shift && key == keymap::PROMPT_SHOW_BINDINGS.key && !repeat {
+                self.prompt.as_mut().unwrap().toggle_hints();
+                return false;
+            }
+
+            let prompt = self.prompt.as_mut().unwrap();
+
+            // Handle physical shortcuts before inserting ordinary text.
+            let handled = prompt.handle_key(key, repeat, alt, shift);
+
+            if !handled && !alt {
+                if let Some(text) = text {
+                    prompt.insert_text(text);
+                }
+            }
+
+            // A prompt is modal: never forward its keys to navigation.
+            return false;
         }
-
-        return false;
-    }
-
-    // Shift+/ toggles prompt hints.
-    if !alt
-        && shift
-        && key == keymap::PROMPT_SHOW_BINDINGS.key
-        && !repeat
-    {
-        self.prompt.as_mut().unwrap().toggle_hints();
-        return false;
-    }
-
-    let prompt = self.prompt.as_mut().unwrap();
-
-    // Handle physical shortcuts before inserting ordinary text.
-    let handled = prompt.handle_key(key, repeat, alt, shift);
-
-    if !handled && !alt {
-        if let Some(text) = text {
-            prompt.insert_text(text);
-        }
-    }
-
-    // A prompt is modal: never forward its keys to navigation.
-    return false;
-}
 
         // -------------------------------------------------------------
         // Close interface
@@ -433,11 +429,8 @@ if self.prompt.is_some() {
                     return;
                 };
 
-                match PromptState::open(manager, target) {
-                    Ok(prompt) => {
-                        self.prompt = Some(prompt);
-                        self.message.clear();
-                    }
+                match self.open_prompt(manager, target, PromptConfig::default()) {
+                    Ok(()) => {}
 
                     Err(error) => {
                         self.message = error.message().to_owned();
@@ -545,15 +538,13 @@ if self.prompt.is_some() {
         }
     }
 
-pub(super) fn prompt_hints(&self) -> Option<&'static [PromptHint]> {
+    pub(super) fn prompt_hints(&self) -> Option<Vec<PromptHint>> {
     self.prompt.as_ref().map(PromptState::hints)
 }
 
-pub(super) fn prompt_segments(&self) -> Option<Vec<PromptSegment>> {
-    self.prompt
-        .as_ref()
-        .map(PromptState::display_segments)
-}
+    pub(super) fn prompt_segments(&self) -> Option<Vec<PromptSegment>> {
+        self.prompt.as_ref().map(PromptState::display_segments)
+    }
 
     fn submit_prompt(&mut self, manager: &mut ModuleManager) {
         let Some(mut prompt) = self.prompt.take() else {
@@ -793,5 +784,19 @@ impl HckUiState {
                         ))
             }),
         }
+    }
+
+    pub fn open_prompt(
+        &mut self,
+        manager: &ModuleManager,
+        target: ObjectId,
+        config: PromptConfig,
+    ) -> Result<(), PromptOpenError> {
+        let prompt = PromptState::open(manager, target, config)?;
+
+        self.prompt = Some(prompt);
+        self.message.clear();
+
+        Ok(())
     }
 }

@@ -37,11 +37,12 @@ const HINT_ROW_GAP: f32 = 1.0;
 const FONT_ADVANCE_RATIO: f32 = 0.6;
 
 const PROMPT_INPUT: [f32; 4] = [0.96, 0.97, 0.99, 1.0];
-const PROMPT_DIGIT: [f32; 4] = [0.88, 0.96, 0.90, 1.0];
+const DIGIT: [f32; 4] = [0.88, 0.96, 0.90, 1.0];
 const PROMPT_MINUS: [f32; 4] = [0.96, 0.31, 0.36, 1.0];
 const PROMPT_POINT: [f32; 4] = [1.0, 0.66, 0.32, 1.0];
 const PROMPT_CURSOR: [f32; 4] = ACCENT;
 const PROMPT_ERROR: [f32; 4] = [1.0, 0.38, 0.40, 1.0];
+const METADATA_SEPARATOR: [f32; 4] = [0.40, 0.83, 0.94, 1.0];
 
 #[derive(Clone, Copy)]
 struct HintDisplay {
@@ -321,9 +322,15 @@ pub fn build(
             .into_iter()
             .map(|segment| {
                 let color = match segment.kind {
-                    super::prompt::PromptSegmentKind::Label => MUTED,
-                    super::prompt::PromptSegmentKind::Input => PROMPT_INPUT,
-                    super::prompt::PromptSegmentKind::Digit => PROMPT_DIGIT,
+                    super::prompt::PromptSegmentKind::Name => TEXT,
+                    super::prompt::PromptSegmentKind::Bracket => MUTED,
+
+                    super::prompt::PromptSegmentKind::MetadataNumber => DIGIT,
+                    super::prompt::PromptSegmentKind::MetadataText => TEXT,
+                    super::prompt::PromptSegmentKind::MetadataSeparator => METADATA_SEPARATOR,
+
+                    super::prompt::PromptSegmentKind::Input => TEXT,
+                    super::prompt::PromptSegmentKind::Digit => DIGIT,
                     super::prompt::PromptSegmentKind::Minus => PROMPT_MINUS,
                     super::prompt::PromptSegmentKind::Point => PROMPT_POINT,
                     super::prompt::PromptSegmentKind::Cursor => PROMPT_CURSOR,
@@ -539,4 +546,4 @@ fn wrap_binding_hints(bindings: &[HintDisplay], max_width: f32) -> Vec<Vec<HintD
     }
 
     rows
- }
+}
