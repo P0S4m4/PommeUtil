@@ -9,7 +9,12 @@
 
 Offline mode support
 
-Fullbright
+<details>
+<summary>Render</summary>
+ <ul>
+  <li>FullBright</li>
+ </ul>
+</details>
 
 ## Contributing
 

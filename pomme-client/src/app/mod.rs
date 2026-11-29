@@ -909,6 +909,24 @@ impl ApplicationHandler for App {
                         self.core.input.on_key_event(&event);
                         return app;
                     }
+
+                    // Module default keybinds.
+                    let module_input_live = matches!(
+                        &app,
+                        AppPhase::InGame { game, .. } if game.input_live()
+                    );
+
+                    if module_input_live
+                        && !self.core.input.action_held(Action::DebugModifier)
+                        && let Some(code) = key
+                        && self
+                            .core
+                            .hck
+                            .handle_keyboard_event(code, event.state, event.repeat)
+                    {
+                        return app;
+                    }
+
                     // F3 held suppresses global keys (vanilla
                     // handleGlobalKeyPress); press only, no repeat.
                     if let Some(Gfx { window, .. }) = app.gfx_mut()
