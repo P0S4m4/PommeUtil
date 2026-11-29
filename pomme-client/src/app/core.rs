@@ -1126,6 +1126,7 @@ pub struct AppCore {
     game_dynamic_atlas_keys: HashSet<String>,
 
     pub hck: crate::hck::ModuleManager,
+    pub hck_ui: crate::hck::ui::HckUiState,
 }
 
 /// Folds the credits roll's keys into a `CREDITS_KEY_*` mask. Both control
@@ -1289,6 +1290,7 @@ impl AppCore {
             player_faces_packed: false,
             game_dynamic_atlas_keys: HashSet::new(),
             hck: crate::hck::ModuleManager::default(),
+            hck_ui: crate::hck::ui::HckUiState::default(),
         };
         core.configure_resources();
         core

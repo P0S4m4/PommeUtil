@@ -910,6 +910,57 @@ impl ApplicationHandler for App {
                         return app;
                     }
 
+
+// HCK interface input.
+if self.core.hck_ui.is_open() {
+    if event.state.is_pressed()
+        && let Some(code) = key
+    {
+        // F8 closes HCK, regardless of the current selection.
+        if code == winit::keyboard::KeyCode::F8 && !event.repeat {
+            self.core.hck_ui.set_open(false, &self.core.hck);
+            self.core.input.set_menu_capture(false);
+            self.core.input.set_screen_open(false);
+        } else if self.core.hck_ui.handle_key(
+            code,
+            event.repeat,
+            &mut self.core.hck,
+        ) {
+            // Escape closed HCK.
+            self.core.input.set_menu_capture(false);
+            self.core.input.set_screen_open(false);
+        }
+    }
+
+    // Never forward HCK navigation keys to normal gameplay.
+    return app;
+}
+
+// Temporary HCK open shortcut: F8.
+let hck_gameplay = matches!(
+    &app,
+    AppPhase::InGame { game, .. } if game.input_live()
+);
+
+if hck_gameplay
+    && event.state.is_pressed()
+    && !event.repeat
+    && key == Some(winit::keyboard::KeyCode::F8)
+{
+    // Prevent keys held before opening from remaining active.
+    let _ = self.core.input.release_all();
+    let _ = self.core.input.consume_mouse_delta();
+
+    // Treat HCK as a modal screen for normal gameplay input.
+    self.core.input.set_menu_capture(true);
+    self.core.input.set_screen_open(true);
+
+    self.core.hck_ui.set_open(true, &self.core.hck);
+
+    return app;
+}
+
+
                     // Module default keybinds.
                     let module_input_live = matches!(
                         &app,

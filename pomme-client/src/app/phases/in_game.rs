@@ -3327,7 +3327,7 @@ pub fn update_game(
         core.time_tick_accumulator -= TICK_RATE;
     }
 
-    if game.input_live() && game.chunk_load_bench.is_none() {
+    if game.input_live() && game.chunk_load_bench.is_none() && !core.hck_ui.is_open() {
         gfx.renderer.update_camera(
             &mut core.input,
             dt,
@@ -3335,6 +3335,9 @@ pub fn update_game(
             core.menu.invert_mouse_x,
             core.menu.invert_mouse_y,
         );
+if core.hck_ui.is_open() {
+    core.input.consume_mouse_delta();
+}
         // `Entity.turn` tells the vehicle (`onPassengerTurned`): a boat holds
         // its rider's yaw within reach of its own.
         if let Some(boat) = game
@@ -3448,7 +3451,7 @@ pub fn update_game(
     // Chat counts as text capture too, so digits/E/Q/F type instead of acting
     // as game keys (vanilla suppresses KeyMappings while any screen is open).
     core.input.text_capture = game.wants_text_input() || game.chat.is_open();
-    let screen_open = game.paused || game.gui_open() || game.death_screen_open;
+    let screen_open = game.paused || game.gui_open() || game.death_screen_open || core.hck_ui.is_open();
     core.input.set_menu_capture(screen_open);
     core.input.controls = core.menu.controls;
     core.input
@@ -5638,6 +5641,14 @@ pub fn update_game(
             .set_terrain_format(game.mesh_dispatcher.format());
         game.rebuild_meshes();
     }
+crate::hck::ui::build(
+    &mut elements,
+    sw,
+    sh,
+    gs,
+    &core.hck,
+    &mut core.hck_ui,
+);
     if let Err(e) = gfx.renderer.render_world(
         game.block_registry.render_view(),
         &gfx.window,

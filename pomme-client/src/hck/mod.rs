@@ -7,7 +7,9 @@ use crate::app::input::InputKey;
 use crate::renderer::pipelines::lightmap::LightmapInfo;
 
 pub mod modules;
+pub mod objects;
 pub(crate) mod settings;
+pub mod ui;
 
 use modules::ModuleId;
 use settings::{SettingError, SettingValue, SettingsStore};
