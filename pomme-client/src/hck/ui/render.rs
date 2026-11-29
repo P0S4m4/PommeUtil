@@ -39,6 +39,9 @@ const HORIZONTAL_PADDING: f32 = 8.0;
 const ACCENT_WIDTH: f32 = 2.0;
 const SEPARATOR_HEIGHT: f32 = 1.0;
 
+const HINT_HEIGHT: f32 = LINE_HEIGHT;
+const FONT_ADVANCE_RATIO: f32 = 0.6;
+
 /// Builds the full-screen HCK overlay.
 ///
 /// `gui_scale` is intentionally ignored. HCK uses its own UI scale.
@@ -61,7 +64,18 @@ pub fn build(
 let margin = 8.0;
 
 let message_y = screen_h - MESSAGE_HEIGHT;
-let status_y = message_y - STATUS_HEIGHT;
+
+// Only reserve a hint row when we're inside a binding group.
+let binding_hints = ui.binding_hints(manager);
+
+let hint_height = if binding_hints.is_empty() {
+    0.0
+} else {
+    HINT_HEIGHT
+};
+
+let hint_y = message_y - hint_height;
+let status_y = hint_y - STATUS_HEIGHT;
 
 let header_height = HEADER_HEIGHT;
 let canvas_y = header_height;
@@ -106,11 +120,12 @@ let row_height = ROW_HEIGHT;
     // -------------------------------------------------------------
 
     let breadcrumb = path
-        .iter()
-        .filter_map(|id| resolver.resolve(manager, *id).ok())
-        .map(|view| view.name)
-        .collect::<Vec<_>>()
-        .join(" / ");
+    .iter()
+    .skip(1)
+    .filter_map(|id| resolver.resolve(manager, *id).ok())
+    .map(|view| view.name)
+    .collect::<Vec<_>>()
+    .join(" / ");
 
 push_spans(
     elements,
@@ -227,27 +242,92 @@ push_spans(
         ACCENT,
     ));
 
-    let position = if children.is_empty() {
-        "0/0".to_owned()
-    } else {
-        format!("{}/{}", selected_index + 1, children.len())
-    };
+ let position = if children.is_empty() {
+    "0/0".to_owned()
+} else {
+    format!("{}/{}", selected_index + 1, children.len())
+};
 
-    let selected_name = selected
-        .and_then(|id| resolver.resolve(manager, id).ok())
-        .map_or("", |view| view.name);
+let selected_name = selected
+    .and_then(|id| resolver.resolve(manager, id).ok())
+    .map_or("", |view| view.name);
 
-push_spans(
+// JetBrains Mono is monospaced, so its width is predictable.
+// This lets us right-align the selected object and position
+// without adding dependencies or exposing renderer internals.
+let right_text = if selected_name.is_empty() {
+    position
+} else {
+    format!("{selected_name}   {position}")
+};
+
+let character_width = FONT_RASTER_SIZE * FONT_ADVANCE_RATIO;
+
+let right_width =
+    right_text.chars().count() as f32 * character_width;
+
+let right_x = (screen_w - margin - right_width)
+    .max(margin + 80.0);
+
+// Left side: current mode.
+push_text(
     elements,
     margin,
     line_text_y(status_y),
-    vec![
-        make_span("NORMAL", [0.70, 0.84, 1.0, 1.0]),
-        make_span("  Modules", TEXT),
-        make_span(format!("  {selected_name}"), MUTED),
-        make_span(format!("  {position}"), VALUE),
-    ],
+    "NORMAL".to_owned(),
+    FONT_SCALE,
+    [0.70, 0.84, 1.0, 1.0],
 );
+
+// Right side: selected object, followed by position.
+push_text(
+    elements,
+    right_x,
+    line_text_y(status_y),
+    right_text,
+    FONT_SCALE,
+    VALUE,
+);
+
+// -------------------------------------------------------------
+// Binding suggestions
+// -------------------------------------------------------------
+
+if !binding_hints.is_empty() {
+    elements.push(rect(
+        0.0,
+        hint_y,
+        screen_w,
+        HINT_HEIGHT,
+        STATUS_BG,
+    ));
+
+    let mut spans = Vec::new();
+
+    for binding in &binding_hints {
+        spans.push(make_span(
+            key_label(binding.key),
+            ACCENT,
+        ));
+
+        spans.push(make_span(
+            format!(" {}", binding.name),
+            TEXT,
+        ));
+
+        spans.push(make_span(
+            "    ",
+            MUTED,
+        ));
+    }
+
+    push_spans(
+        elements,
+        margin,
+        line_text_y(hint_y),
+        spans,
+    );
+}
 
     // -------------------------------------------------------------
     // Message bar / minibuffer position
@@ -445,4 +525,14 @@ fn line_text_y(line_top: f32) -> f32 {
     let baseline = (LINE_HEIGHT - ascent - descent) * 0.5 + ascent;
 
     (line_top + baseline - FONT_BASELINE).round()
+}
+fn key_label(key: winit::keyboard::KeyCode) -> &'static str {
+    use winit::keyboard::KeyCode;
+
+    match key {
+        KeyCode::KeyT => "t",
+        KeyCode::KeyE => "e",
+        KeyCode::Space => "SPC",
+        _ => "?",
+    }
 }

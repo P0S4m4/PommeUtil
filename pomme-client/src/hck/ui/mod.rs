@@ -1,3 +1,4 @@
+mod keymap;
 mod navigation;
 mod render;
 

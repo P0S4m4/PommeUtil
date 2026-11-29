@@ -9,11 +9,15 @@ use crate::hck::{
 /// The resolver obtains the current object from ModuleManager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectId {
-    /// Root of the Modules tab.
+    /// Root of the entire HCK environment.
+    HckRoot,
+
+    /// Top-level managers.
     ModulesRoot,
+    AccountsRoot,
+    ServersRoot,
 
     ModuleGroup(ModuleGroupId),
-
     Module(ModuleId),
 
     Setting {
@@ -21,7 +25,6 @@ pub enum ObjectId {
         setting: SettingId,
     },
 
-    /// A choice belonging to an Enum or ChoiceList setting.
     Choice {
         module: ModuleId,
         setting: SettingId,

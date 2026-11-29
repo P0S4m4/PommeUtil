@@ -916,18 +916,26 @@ impl ApplicationHandler for App {
                             && let Some(code) = key
                         {
                             // F8 closes HCK, regardless of the current selection.
-                            if code == winit::keyboard::KeyCode::Tab && self.core.input.key_mods().alt && !event.repeat {
+                            if code == winit::keyboard::KeyCode::Tab
+                                && self.core.input.key_mods().alt
+                                && !event.repeat
+                            {
                                 self.core.hck_ui.set_open(false, &self.core.hck);
                                 self.core.input.set_menu_capture(false);
                                 self.core.input.set_screen_open(false);
-                            } else if self.core.hck_ui.handle_key(
-                                code,
-                                event.repeat,
-                                &mut self.core.hck,
-                            ) {
-                                // Escape closed HCK.
-                                self.core.input.set_menu_capture(false);
-                                self.core.input.set_screen_open(false);
+                            } else {
+                                let alt = self.core.input.key_mods().alt;
+
+                                if self.core.hck_ui.handle_key(
+                                    code,
+                                    event.repeat,
+                                    alt,
+                                    &mut self.core.hck,
+                                ) {
+                                    // Existing HCK close handling.
+                                    self.core.input.set_menu_capture(false);
+                                    self.core.input.set_screen_open(false);
+                                }
                             }
                         }
 
@@ -944,7 +952,8 @@ impl ApplicationHandler for App {
                     if hck_gameplay
                         && event.state.is_pressed()
                         && !event.repeat
-                        && key == Some(winit::keyboard::KeyCode::Tab)  && self.core.input.key_mods().alt
+                        && key == Some(winit::keyboard::KeyCode::Tab)
+                        && self.core.input.key_mods().alt
                     {
                         // Prevent keys held before opening from remaining active.
                         let _ = self.core.input.release_all();

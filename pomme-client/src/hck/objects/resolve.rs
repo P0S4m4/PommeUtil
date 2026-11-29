@@ -51,12 +51,24 @@ impl ObjectResolver {
         let mut result = Vec::new();
 
         match parent {
+            ObjectId::HckRoot => {
+                result.extend([
+                    ObjectId::ModulesRoot,
+                    ObjectId::AccountsRoot,
+                    ObjectId::ServersRoot,
+                ]);
+            }
+
             ObjectId::ModulesRoot => {
                 result.extend(
                     modules::GROUPS
                         .iter()
                         .map(|group| ObjectId::ModuleGroup(group.id)),
                 );
+            }
+
+            ObjectId::AccountsRoot | ObjectId::ServersRoot => {
+                // Their managers will provide children later.
             }
 
             ObjectId::ModuleGroup(group_id) => {
@@ -118,7 +130,11 @@ impl ObjectResolver {
         id: ObjectId,
     ) -> Result<Option<ObjectId>, ObjectResolveError> {
         match id {
-            ObjectId::ModulesRoot => Ok(None),
+            ObjectId::HckRoot => Ok(None),
+
+            ObjectId::ModulesRoot | ObjectId::AccountsRoot | ObjectId::ServersRoot => {
+                Ok(Some(ObjectId::HckRoot))
+            }
 
             ObjectId::ModuleGroup(group_id) => {
                 find_group(group_id)?;
@@ -198,7 +214,11 @@ impl ObjectResolver {
         let parent = self.parent(manager, id)?;
 
         let children = self.children(manager, id)?;
-        let has_children = !children.is_empty();
+        let has_children = match id {
+            ObjectId::HckRoot | ObjectId::AccountsRoot | ObjectId::ServersRoot => true,
+
+            _ => !children.is_empty(),
+        };
 
         let view = match id {
             ObjectId::ModulesRoot => ObjectView::empty(
@@ -206,6 +226,42 @@ impl ObjectResolver {
                 parent,
                 "Modules",
                 "Browse registered modules.",
+                ObjectKind::Root,
+                has_children,
+            ),
+
+            ObjectId::HckRoot => ObjectView::empty(
+                id,
+                parent,
+                "Home",
+                "HCK application root.",
+                ObjectKind::Root,
+                has_children,
+            ),
+
+            ObjectId::ModulesRoot => ObjectView::empty(
+                id,
+                parent,
+                "Modules",
+                "Browse registered modules.",
+                ObjectKind::Root,
+                has_children,
+            ),
+
+            ObjectId::AccountsRoot => ObjectView::empty(
+                id,
+                parent,
+                "Alt Manager",
+                "Manage Minecraft accounts.",
+                ObjectKind::Root,
+                has_children,
+            ),
+
+            ObjectId::ServersRoot => ObjectView::empty(
+                id,
+                parent,
+                "Servers",
+                "Manage multiplayer servers.",
                 ObjectKind::Root,
                 has_children,
             ),
@@ -492,5 +548,43 @@ mod tests {
         assert_eq!(view.name, "FullBright");
         assert!(view.toggleable);
         assert!(matches!(view.value, ObjectValue::Bool(false)));
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+
+    #[test]
+    fn hck_root_lists_manager_objects() {
+        let manager = ModuleManager::default();
+        let resolver = ObjectResolver;
+
+        let children = resolver
+            .children(&manager, ObjectId::HckRoot)
+            .unwrap();
+
+        assert_eq!(
+            children,
+            vec![
+                ObjectId::ModulesRoot,
+                ObjectId::AccountsRoot,
+                ObjectId::ServersRoot,
+            ]
+        );
+
+        assert_eq!(
+            resolver
+                .parent(&manager, ObjectId::ModulesRoot)
+                .unwrap(),
+            Some(ObjectId::HckRoot),
+        );
+
+        let accounts = resolver
+            .resolve(&manager, ObjectId::AccountsRoot)
+            .unwrap();
+
+        assert_eq!(accounts.name, "Alt Manager");
+        assert!(accounts.has_children);
     }
 }
