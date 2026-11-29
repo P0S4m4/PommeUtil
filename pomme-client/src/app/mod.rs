@@ -924,23 +924,14 @@ impl ApplicationHandler for App {
                                 self.core.input.set_menu_capture(false);
                                 self.core.input.set_screen_open(false);
                             } else {
-                                let alt = self.core.input.key_mods().alt;
-
                                 let modifiers = self.core.input.key_mods();
 
-                                // Text is inserted only without Alt. This prevents Alt+Space and
-                                // Alt+Q from inserting characters into the prompt.
-                                if !modifiers.alt
-                                    && let Some(text) = event.text.as_deref()
-                                {
-                                    self.core.hck_ui.handle_text(text);
-                                }
-
-                                if self.core.hck_ui.handle_key(
+                                if self.core.hck_ui.handle_key_with_text(
                                     code,
                                     event.repeat,
                                     modifiers.alt,
                                     modifiers.shift,
+                                    event.text.as_deref(),
                                     &mut self.core.hck,
                                 ) {
                                     // Existing HCK close handling.

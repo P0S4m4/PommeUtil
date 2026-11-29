@@ -100,41 +100,61 @@ impl HckUiState {
         }
 
         // -------------------------------------------------------------
-        // Active prompt
-        // -------------------------------------------------------------
+// Active prompt
+// -------------------------------------------------------------
 
-        if self.prompt.is_some() {
-            // Escape cancels the prompt, but leaves HCK open.
-            if key == KeyCode::Escape && !repeat {
-                self.prompt = None;
-                self.message.clear();
-                return false;
-            }
+if self.prompt.is_some() {
+    // Escape cancels the prompt, but leaves HCK open.
+    if key == KeyCode::Escape && !repeat {
+        self.prompt = None;
+        self.message.clear();
+        return false;
+    }
 
-            // Alt+Space submits the current value.
-            if alt && !shift && key == keymap::PROMPT_SUBMIT.key && !repeat {
-                self.submit_prompt(manager);
-                return false;
-            }
+    // Alt+Space submits the current value.
+    if alt && !shift && key == keymap::PROMPT_SUBMIT.key && !repeat {
+        self.submit_prompt(manager);
+        return false;
+    }
 
-            // Alt+Q erases the previous word.
-            if alt && !shift && key == keymap::PROMPT_ERASE_LAST.key && !repeat {
-                if let Some(prompt) = &mut self.prompt {
-                    prompt.erase_previous_word();
-                }
-                return false;
-            }
+    // Alt+Q: backspace.
+    // Alt+Shift+Q: clear the entire input.
+    if alt && key == keymap::PROMPT_ERASE_LAST.key && !repeat {
+        let prompt = self.prompt.as_mut().unwrap();
 
-            // Other Alt shortcuts do not enter the prompt buffer.
-            if !alt {
-                if let Some(prompt) = &mut self.prompt {
-                    prompt.handle_key(key);
-                }
-            }
-
-            // A prompt is modal: never pass its keys to navigation or bindings.
-            return false;
+        if shift {
+            prompt.clear_input();
+        } else {
+            prompt.backspace();
         }
+
+        return false;
+    }
+
+    // Shift+/ toggles prompt hints.
+    if !alt
+        && shift
+        && key == keymap::PROMPT_SHOW_BINDINGS.key
+        && !repeat
+    {
+        self.prompt.as_mut().unwrap().toggle_hints();
+        return false;
+    }
+
+    let prompt = self.prompt.as_mut().unwrap();
+
+    // Handle physical shortcuts before inserting ordinary text.
+    let handled = prompt.handle_key(key, repeat, alt, shift);
+
+    if !handled && !alt {
+        if let Some(text) = text {
+            prompt.insert_text(text);
+        }
+    }
+
+    // A prompt is modal: never forward its keys to navigation.
+    return false;
+}
 
         // -------------------------------------------------------------
         // Close interface
@@ -524,6 +544,16 @@ impl HckUiState {
             "NORMAL"
         }
     }
+
+pub(super) fn prompt_hints(&self) -> Option<&'static [PromptHint]> {
+    self.prompt.as_ref().map(PromptState::hints)
+}
+
+pub(super) fn prompt_segments(&self) -> Option<Vec<PromptSegment>> {
+    self.prompt
+        .as_ref()
+        .map(PromptState::display_segments)
+}
 
     fn submit_prompt(&mut self, manager: &mut ModuleManager) {
         let Some(mut prompt) = self.prompt.take() else {
