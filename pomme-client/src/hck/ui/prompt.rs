@@ -2,11 +2,9 @@ use std::ops::Range;
 
 use winit::keyboard::KeyCode;
 
-use crate::hck::{
-    ModuleManager,
-    objects::{ObjectId, ObjectKind, ObjectResolver, ObjectValue},
-    settings::{SettingKind, SettingValue, ValueRange},
-};
+use crate::hck::ModuleManager;
+use crate::hck::objects::{ObjectId, ObjectKind, ObjectResolver, ObjectValue};
+use crate::hck::settings::{SettingKind, SettingValue, ValueRange};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptOpenError {
@@ -25,13 +23,66 @@ impl PromptOpenError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericBase {
+    Decimal,
+    Hexadecimal,
+}
+
+impl NumericBase {
+    pub const fn radix(self) -> u32 {
+        match self {
+            Self::Decimal => 10,
+            Self::Hexadecimal => 16,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PromptConfig {
+    pub numeric_base: NumericBase,
+    pub show_hints: bool,
+}
+
+impl PromptConfig {
+    pub const fn decimal() -> Self {
+        Self {
+            numeric_base: NumericBase::Decimal,
+            show_hints: false,
+        }
+    }
+
+    pub const fn hexadecimal() -> Self {
+        Self {
+            numeric_base: NumericBase::Hexadecimal,
+            show_hints: false,
+        }
+    }
+
+    pub const fn with_hints(mut self, show: bool) -> Self {
+        self.show_hints = show;
+        self
+    }
+}
+
+impl Default for PromptConfig {
+    fn default() -> Self {
+        Self::decimal()
+    }
+}
+
 // =============================================================
 // Prompt rendering data
 // =============================================================
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PromptSegmentKind {
-    Label,
+    Name,
+    Bracket,
+    MetadataNumber,
+    MetadataText,
+    MetadataSeparator,
+
     Input,
     Digit,
     Minus,
@@ -53,129 +104,6 @@ pub(super) struct PromptHint {
 }
 
 // =============================================================
-// Prompt hints
-// =============================================================
-
-const COMMON_HINTS: &[PromptHint] = &[
-    PromptHint {
-        key: "Alt+Q",
-        name: "Backspace",
-    },
-    PromptHint {
-        key: "Alt+Shift+Q",
-        name: "Clear input",
-    },
-    PromptHint {
-        key: "Alt+Space",
-        name: "Submit",
-    },
-    PromptHint {
-        key: "Shift+/",
-        name: "Toggle hints",
-    },
-];
-
-const INTEGER_HINTS: &[PromptHint] = &[
-    PromptHint {
-        key: "m",
-        name: "Switch sign",
-    },
-    PromptHint {
-        key: "Alt+Q",
-        name: "Backspace",
-    },
-    PromptHint {
-        key: "Alt+Shift+Q",
-        name: "Clear input",
-    },
-    PromptHint {
-        key: "Alt+Space",
-        name: "Submit",
-    },
-    PromptHint {
-        key: "Shift+/",
-        name: "Toggle hints",
-    },
-];
-
-const FLOAT_HINTS: &[PromptHint] = &[
-    PromptHint {
-        key: "m",
-        name: "Switch sign",
-    },
-    PromptHint {
-        key: ".",
-        name: "Set point",
-    },
-    PromptHint {
-        key: "Alt+Q",
-        name: "Backspace",
-    },
-    PromptHint {
-        key: "Alt+Shift+Q",
-        name: "Clear input",
-    },
-    PromptHint {
-        key: "Alt+Space",
-        name: "Submit",
-    },
-    PromptHint {
-        key: "Shift+/",
-        name: "Toggle hints",
-    },
-];
-
-const FLOAT_RANGE_HINTS: &[PromptHint] = &[
-    PromptHint {
-        key: "m",
-        name: "Switch sign",
-    },
-    PromptHint {
-        key: ".",
-        name: "Set point",
-    },
-    PromptHint {
-        key: "Shift+.",
-        name: "Range separator",
-    },
-    PromptHint {
-        key: "Alt+Q",
-        name: "Backspace",
-    },
-    PromptHint {
-        key: "Alt+Shift+Q",
-        name: "Clear input",
-    },
-    PromptHint {
-        key: "Alt+Space",
-        name: "Submit",
-    },
-    PromptHint {
-        key: "Shift+/",
-        name: "Toggle hints",
-    },
-];
-
-const BOOL_HINTS: &[PromptHint] = &[
-    PromptHint {
-        key: "F",
-        name: "True",
-    },
-    PromptHint {
-        key: "J",
-        name: "False",
-    },
-    PromptHint {
-        key: "Alt+Space",
-        name: "Submit",
-    },
-    PromptHint {
-        key: "Shift+/",
-        name: "Toggle hints",
-    },
-];
-
-// =============================================================
 // Prompt state
 // =============================================================
 
@@ -194,12 +122,16 @@ pub struct PromptState {
 
     error: Option<String>,
     show_hints: bool,
+
+    numeric_base: NumericBase,
+    settings_open: bool,
 }
 
 impl PromptState {
     pub fn open(
         manager: &ModuleManager,
         target: ObjectId,
+        config: PromptConfig,
     ) -> Result<Self, PromptOpenError> {
         let view = ObjectResolver
             .resolve(manager, target)
@@ -223,16 +155,24 @@ impl PromptState {
         let input = match view.value {
             ObjectValue::Bool(value) => value.to_string(),
 
-            ObjectValue::Integer(value) => value.to_string(),
+            ObjectValue::Integer(value) => format_integer_base(value, config.numeric_base),
 
-            ObjectValue::Float(value) => value.to_string(),
+            ObjectValue::Float(value) => format_float_base(value, config.numeric_base),
 
             ObjectValue::IntegerRange(value) => {
-                format!("{}..{}", value.min(), value.max())
+                format!(
+                    "{}..{}",
+                    format_integer_base(value.min(), config.numeric_base),
+                    format_integer_base(value.max(), config.numeric_base),
+                )
             }
 
             ObjectValue::FloatRange(value) => {
-                format!("{}..{}", value.min(), value.max())
+                format!(
+                    "{}..{}",
+                    format_float_base(value.min(), config.numeric_base),
+                    format_float_base(value.max(), config.numeric_base),
+                )
             }
 
             ObjectValue::String(value) => value.to_owned(),
@@ -251,8 +191,22 @@ impl PromptState {
             input,
             cursor,
             error: None,
-            show_hints: true,
+            show_hints: config.show_hints,
+            numeric_base: config.numeric_base,
+            settings_open: false,
         })
+    }
+
+    pub fn open_prompt(
+        &mut self,
+        manager: &ModuleManager,
+        target: ObjectId,
+        config: PromptConfig,
+    ) -> Result<(), PromptOpenError> {
+        let prompt = PromptState::open(manager, target, config)?;
+        self.prompt = Some(prompt);
+        self.message.clear();
+        Ok(())
     }
 
     pub fn target(&self) -> ObjectId {
@@ -267,26 +221,122 @@ impl PromptState {
         self.error = Some(error.into());
     }
 
-    pub fn hints(&self) -> &'static [PromptHint] {
+    pub fn hints(&self) -> Vec<PromptHint> {
         if !self.show_hints {
-            return &[];
+            return Vec::new();
         }
 
-        match self.kind {
-            SettingKind::Bool { .. } => BOOL_HINTS,
+        let mut hints = Vec::new();
 
-            SettingKind::Integer { .. }
-            | SettingKind::IntegerRange { .. } => INTEGER_HINTS,
+        if self.settings_open {
+            if self.is_numeric() {
+                hints.push(PromptHint {
+                    key: "D",
+                    name: "Decimal",
+                });
 
-            SettingKind::Float { .. } => FLOAT_HINTS,
+                hints.push(PromptHint {
+                    key: "H",
+                    name: "Hexadecimal",
+                });
+            }
 
-            SettingKind::FloatRange { .. } => FLOAT_RANGE_HINTS,
+            hints.push(PromptHint {
+                key: "ESC",
+                name: "Back",
+            });
 
-            SettingKind::String { .. } => COMMON_HINTS,
+            hints.push(PromptHint {
+                key: "Alt+S",
+                name: "Close settings",
+            });
 
-            SettingKind::Choice { .. }
-            | SettingKind::ChoiceList { .. } => COMMON_HINTS,
+            hints.push(PromptHint {
+                key: "Alt+Shift+/",
+                name: "Toggle hints",
+            });
+
+            return hints;
         }
+
+        if self.is_numeric() {
+            hints.push(PromptHint {
+                key: "asdfghjkl;",
+                name: "0-9",
+            });
+
+            if self.numeric_base == NumericBase::Hexadecimal {
+                hints.push(PromptHint {
+                    key: "wer",
+                    name: "a-c",
+                });
+
+                hints.push(PromptHint {
+                    key: "iop",
+                    name: "d-f",
+                });
+            }
+
+            hints.push(PromptHint {
+                key: "m",
+                name: "Switch sign",
+            });
+        }
+
+        if self.is_float() {
+            hints.push(PromptHint {
+                key: ".",
+                name: "Set point",
+            });
+        }
+
+        if self.is_range() {
+            hints.push(PromptHint {
+                key: "Shift+.",
+                name: "Range separator",
+            });
+        }
+
+        if matches!(self.kind, SettingKind::Bool { .. }) {
+            hints.push(PromptHint {
+                key: "F",
+                name: "True",
+            });
+
+            hints.push(PromptHint {
+                key: "J",
+                name: "False",
+            });
+        }
+
+        hints.push(PromptHint {
+            key: "Alt+Q",
+            name: "Backspace",
+        });
+
+        hints.push(PromptHint {
+            key: "Alt+Shift+Q",
+            name: "Clear input",
+        });
+
+        hints.push(PromptHint {
+            key: "Alt+Space",
+            name: "Submit",
+        });
+
+        if self.is_numeric() {
+            hints.push(PromptHint {
+                key: "Alt+S",
+                name: "Settings",
+            });
+        }
+
+        hints.push(PromptHint {
+            key: "Alt+Shift+/",
+            name: "Toggle hints",
+        });
+
+        hints
     }
 
     pub fn toggle_hints(&mut self) {
@@ -298,9 +348,14 @@ impl PromptState {
     // ---------------------------------------------------------
 
     pub fn insert_text(&mut self, text: &str) {
+        if self.is_numeric() || matches!(self.kind, SettingKind::Bool { .. }) || self.settings_open
+        {
+            return;
+        }
+
         let text: String = text
             .chars()
-            .filter(|character| self.accepts_character(*character))
+            .filter(|character| !character.is_control())
             .collect();
 
         if text.is_empty() {
@@ -318,26 +373,17 @@ impl PromptState {
         }
 
         match self.kind {
-            SettingKind::Integer { .. } => {
-                character.is_ascii_digit() || character == '-'
-            }
+            SettingKind::Integer { .. } => character.is_ascii_digit() || character == '-',
 
             SettingKind::Float { .. } => {
-                character.is_ascii_digit()
-                    || character == '-'
-                    || character == '.'
+                character.is_ascii_digit() || character == '-' || character == '.'
             }
 
-            SettingKind::IntegerRange { .. }
-            | SettingKind::FloatRange { .. } => {
-                character.is_ascii_digit()
-                    || character == '-'
-                    || character == '.'
+            SettingKind::IntegerRange { .. } | SettingKind::FloatRange { .. } => {
+                character.is_ascii_digit() || character == '-' || character == '.'
             }
 
-            SettingKind::Bool { .. } => {
-                character.is_ascii_alphabetic()
-            }
+            SettingKind::Bool { .. } => character.is_ascii_alphabetic(),
 
             SettingKind::String { .. } => true,
 
@@ -368,9 +414,7 @@ impl PromptState {
     }
 
     fn delete_forward(&mut self) {
-        let Some((offset, character)) =
-            self.input[self.cursor..].char_indices().next()
-        else {
+        let Some((offset, character)) = self.input[self.cursor..].char_indices().next() else {
             return;
         };
 
@@ -382,17 +426,13 @@ impl PromptState {
     }
 
     fn move_cursor_left(&mut self) {
-        if let Some((index, _)) =
-            self.input[..self.cursor].char_indices().next_back()
-        {
+        if let Some((index, _)) = self.input[..self.cursor].char_indices().next_back() {
             self.cursor = index;
         }
     }
 
     fn move_cursor_right(&mut self) {
-        if let Some((offset, character)) =
-            self.input[self.cursor..].char_indices().next()
-        {
+        if let Some((offset, character)) = self.input[self.cursor..].char_indices().next() {
             self.cursor += offset + character.len_utf8();
         }
     }
@@ -404,24 +444,21 @@ impl PromptState {
     fn is_integer(&self) -> bool {
         matches!(
             self.kind,
-            SettingKind::Integer { .. }
-                | SettingKind::IntegerRange { .. }
+            SettingKind::Integer { .. } | SettingKind::IntegerRange { .. }
         )
     }
 
     fn is_float(&self) -> bool {
         matches!(
             self.kind,
-            SettingKind::Float { .. }
-                | SettingKind::FloatRange { .. }
+            SettingKind::Float { .. } | SettingKind::FloatRange { .. }
         )
     }
 
     fn is_range(&self) -> bool {
         matches!(
             self.kind,
-            SettingKind::IntegerRange { .. }
-                | SettingKind::FloatRange { .. }
+            SettingKind::IntegerRange { .. } | SettingKind::FloatRange { .. }
         )
     }
 
@@ -519,15 +556,42 @@ impl PromptState {
     /// Handles prompt-local physical key bindings.
     ///
     /// Returns true when the key must not be inserted as text.
-    pub fn handle_key(
-        &mut self,
-        key: KeyCode,
-        repeat: bool,
-        alt: bool,
-        shift: bool,
-    ) -> bool {
+    pub fn handle_key(&mut self, key: KeyCode, repeat: bool, alt: bool, shift: bool) -> bool {
         if alt {
             return false;
+        }
+
+        // The settings subgroup consumes its own keys.
+        if self.settings_open {
+            if repeat {
+                return true;
+            }
+
+            match key {
+                KeyCode::Escape => {
+                    self.settings_open = false;
+                }
+
+                KeyCode::KeyD => {
+                    self.set_numeric_base(NumericBase::Decimal);
+                }
+
+                KeyCode::KeyH => {
+                    self.set_numeric_base(NumericBase::Hexadecimal);
+                }
+
+                _ => {}
+            }
+
+            return true;
+        }
+
+        // Numeric home-row input.
+        if self.is_numeric()
+            && let Some(character) = numeric_input_character(key, self.numeric_base)
+        {
+            self.insert_numeric_character(character);
+            return true;
         }
 
         match key {
@@ -556,15 +620,15 @@ impl PromptState {
                 true
             }
 
-            // Numeric sign binding.
-            KeyCode::KeyM if !shift && (self.is_integer() || self.is_float()) => {
+            // Sign switch for both integer and float inputs.
+            KeyCode::KeyM if self.is_numeric() => {
                 if !repeat {
                     self.toggle_sign();
                 }
                 true
             }
 
-            // Decimal point.
+            // Decimal point for floats.
             KeyCode::Period if !shift && self.is_float() => {
                 if !repeat {
                     self.set_point();
@@ -572,30 +636,23 @@ impl PromptState {
                 true
             }
 
-            // Float range separator. Shift+. inserts two dots.
-            KeyCode::Period
-                if shift
-                    && matches!(self.kind, SettingKind::FloatRange { .. }) =>
-            {
+            // Range separator for integer and float ranges.
+            KeyCode::Period if shift && self.is_range() => {
                 if !repeat {
                     self.insert_range_separator();
                 }
                 true
             }
 
-            // Boolean choices.
-            KeyCode::KeyF
-                if !shift && matches!(self.kind, SettingKind::Bool { .. }) =>
-            {
+            // Boolean input.
+            KeyCode::KeyF if matches!(self.kind, SettingKind::Bool { .. }) => {
                 if !repeat {
                     self.set_boolean(true);
                 }
                 true
             }
 
-            KeyCode::KeyJ
-                if !shift && matches!(self.kind, SettingKind::Bool { .. }) =>
-            {
+            KeyCode::KeyJ if matches!(self.kind, SettingKind::Bool { .. }) => {
                 if !repeat {
                     self.set_boolean(false);
                 }
@@ -611,6 +668,10 @@ impl PromptState {
     // ---------------------------------------------------------
 
     pub fn parse_value(&self) -> Result<SettingValue, &'static str> {
+        if self.input.trim().is_empty() {
+            return Ok(self.default_value());
+        }
+
         match self.kind {
             SettingKind::Bool { .. } => {
                 let value = self
@@ -623,47 +684,26 @@ impl PromptState {
             }
 
             SettingKind::Integer { .. } => {
-                let value = self
-                    .input
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|_| "Invalid integer")?;
-
+                let value = parse_integer_base(&self.input, self.numeric_base)?;
                 Ok(SettingValue::Integer(value))
             }
 
             SettingKind::Float { .. } => {
-                let value = self
-                    .input
-                    .trim()
-                    .parse::<f32>()
-                    .map_err(|_| "Invalid number")?;
-
-                if !value.is_finite() {
-                    return Err("Number must be finite");
-                }
-
+                let value = parse_float_base(&self.input, self.numeric_base)?;
                 Ok(SettingValue::Float(value))
             }
 
             SettingKind::IntegerRange { .. } => {
-                let value = parse_range::<i64>(&self.input)?;
+                let value = parse_integer_range(&self.input, self.numeric_base)?;
                 Ok(SettingValue::IntegerRange(value))
             }
 
             SettingKind::FloatRange { .. } => {
-                let value = parse_range::<f32>(&self.input)?;
-
-                if !value.min().is_finite() || !value.max().is_finite() {
-                    return Err("Range values must be finite");
-                }
-
+                let value = parse_float_range(&self.input, self.numeric_base)?;
                 Ok(SettingValue::FloatRange(value))
             }
 
-            SettingKind::String { .. } => {
-                Ok(SettingValue::String(self.input.clone()))
-            }
+            SettingKind::String { .. } => Ok(SettingValue::String(self.input.clone())),
 
             _ => Err("This setting does not use a text prompt"),
         }
@@ -683,28 +723,29 @@ impl PromptState {
     pub(super) fn display_segments(&self) -> Vec<PromptSegment> {
         let mut segments = Vec::new();
 
-        segments.push(PromptSegment {
-            text: format!("{} [{}]: ", self.name, self.metadata),
-            kind: PromptSegmentKind::Label,
-        });
+        push_prompt_segment(&mut segments, self.name, PromptSegmentKind::Name);
+
+        push_prompt_segment(&mut segments, " [", PromptSegmentKind::Bracket);
+
+        self.push_metadata(&mut segments);
+
+        push_prompt_segment(&mut segments, "]: ", PromptSegmentKind::Bracket);
 
         let mut cursor_inserted = false;
 
         for (index, character) in self.input.char_indices() {
             if index == self.cursor {
-                segments.push(PromptSegment {
-                    text: "|".to_owned(),
-                    kind: PromptSegmentKind::Cursor,
-                });
+                push_prompt_segment(&mut segments, "|", PromptSegmentKind::Cursor);
 
                 cursor_inserted = true;
             }
 
-            let kind = if self.is_integer() || self.is_float() {
+            let kind = if self.is_numeric() {
                 match character {
                     '-' => PromptSegmentKind::Minus,
                     '.' => PromptSegmentKind::Point,
-                    character if character.is_ascii_digit() => {
+                    '0'..='9' => PromptSegmentKind::Digit,
+                    'a'..='f' if self.numeric_base == NumericBase::Hexadecimal => {
                         PromptSegmentKind::Digit
                     }
                     _ => PromptSegmentKind::Input,
@@ -713,27 +754,235 @@ impl PromptState {
                 PromptSegmentKind::Input
             };
 
-            segments.push(PromptSegment {
-                text: character.to_string(),
-                kind,
-            });
+            push_prompt_segment(&mut segments, character.to_string(), kind);
         }
 
         if !cursor_inserted {
-            segments.push(PromptSegment {
-                text: "|".to_owned(),
-                kind: PromptSegmentKind::Cursor,
-            });
+            push_prompt_segment(&mut segments, "|", PromptSegmentKind::Cursor);
         }
 
         if let Some(error) = &self.error {
-            segments.push(PromptSegment {
-                text: format!("  [{error}]"),
-                kind: PromptSegmentKind::Error,
-            });
+            push_prompt_segment(
+                &mut segments,
+                format!("  [{error}]"),
+                PromptSegmentKind::Error,
+            );
         }
 
         segments
+    }
+
+    pub fn toggle_settings(&mut self) {
+        if self.is_numeric() {
+            self.settings_open = !self.settings_open;
+        }
+    }
+
+    pub fn settings_open(&self) -> bool {
+        self.settings_open
+    }
+
+    fn is_numeric(&self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
+    fn set_numeric_base(&mut self, new_base: NumericBase) {
+        if !self.is_numeric() || self.numeric_base == new_base {
+            return;
+        }
+
+        let converted = match self.kind {
+            SettingKind::Integer { .. } => parse_integer_base(&self.input, self.numeric_base)
+                .ok()
+                .map(|value| format_integer_base(value, new_base)),
+
+            SettingKind::Float { .. } => parse_float_base(&self.input, self.numeric_base)
+                .ok()
+                .map(|value| format_float_base(value, new_base)),
+
+            SettingKind::IntegerRange { .. } => parse_integer_range(&self.input, self.numeric_base)
+                .ok()
+                .map(|value| {
+                    format!(
+                        "{}..{}",
+                        format_integer_base(value.min(), new_base),
+                        format_integer_base(value.max(), new_base),
+                    )
+                }),
+
+            SettingKind::FloatRange { .. } => parse_float_range(&self.input, self.numeric_base)
+                .ok()
+                .map(|value| {
+                    format!(
+                        "{}..{}",
+                        format_float_base(value.min(), new_base),
+                        format_float_base(value.max(), new_base),
+                    )
+                }),
+
+            _ => None,
+        };
+
+        if let Some(converted) = converted {
+            self.input = converted;
+            self.cursor = self.input.len();
+        }
+
+        self.numeric_base = new_base;
+        self.error = None;
+    }
+
+    fn numeric_input_character(key: KeyCode, base: NumericBase) -> Option<char> {
+        use KeyCode::*;
+
+        match key {
+            // 0-9 in both bases.
+            KeyA => Some('0'),
+            KeyS => Some('1'),
+            KeyD => Some('2'),
+            KeyF => Some('3'),
+            KeyG => Some('4'),
+            KeyH => Some('5'),
+            KeyJ => Some('6'),
+            KeyK => Some('7'),
+            KeyL => Some('8'),
+            Semicolon => Some('9'),
+
+            // a-f in hexadecimal.
+            KeyW if base == NumericBase::Hexadecimal => Some('a'),
+            KeyE if base == NumericBase::Hexadecimal => Some('b'),
+            KeyR if base == NumericBase::Hexadecimal => Some('c'),
+            KeyI if base == NumericBase::Hexadecimal => Some('d'),
+            KeyO if base == NumericBase::Hexadecimal => Some('e'),
+            KeyP if base == NumericBase::Hexadecimal => Some('f'),
+
+            _ => None,
+        }
+    }
+
+    fn insert_numeric_character(&mut self, character: char) {
+        self.input.insert(self.cursor, character);
+        self.cursor += character.len_utf8();
+        self.error = None;
+    }
+
+    fn default_value(&self) -> SettingValue {
+        match self.kind {
+            SettingKind::Bool { default } => SettingValue::Bool(default),
+
+            SettingKind::Integer { default, .. } => SettingValue::Integer(default),
+
+            SettingKind::Float { default, .. } => SettingValue::Float(default),
+
+            SettingKind::IntegerRange { default, .. } => SettingValue::IntegerRange(default),
+
+            SettingKind::FloatRange { default, .. } => SettingValue::FloatRange(default),
+
+            SettingKind::String { default } => SettingValue::String(default.to_owned()),
+
+            SettingKind::Choice { default, .. } => SettingValue::Choice(default),
+
+            SettingKind::ChoiceList { default, .. } => SettingValue::ChoiceList(default.to_vec()),
+        }
+    }
+
+    fn push_metadata(&self, segments: &mut Vec<PromptSegment>) {
+        match self.kind {
+            SettingKind::Integer { default, bounds } => {
+                if let Some(bounds) = bounds {
+                    push_metadata_number(
+                        segments,
+                        format_integer_base(bounds.max(), self.numeric_base),
+                    );
+                    push_metadata_separator(segments, ">");
+                    push_metadata_number(segments, format_integer_base(default, self.numeric_base));
+                    push_metadata_separator(segments, ">");
+                    push_metadata_number(
+                        segments,
+                        format_integer_base(bounds.min(), self.numeric_base),
+                    );
+                } else {
+                    push_metadata_number(segments, format_integer_base(default, self.numeric_base));
+                }
+            }
+
+            SettingKind::Float { default, bounds } => {
+                if let Some(bounds) = bounds {
+                    push_metadata_number(
+                        segments,
+                        format_float_base(bounds.max(), self.numeric_base),
+                    );
+                    push_metadata_separator(segments, ">");
+                    push_metadata_number(segments, format_float_base(default, self.numeric_base));
+                    push_metadata_separator(segments, ">");
+                    push_metadata_number(
+                        segments,
+                        format_float_base(bounds.min(), self.numeric_base),
+                    );
+                } else {
+                    push_metadata_number(segments, format_float_base(default, self.numeric_base));
+                }
+            }
+
+            SettingKind::IntegerRange { default, bounds } => {
+                push_metadata_number(
+                    segments,
+                    format_integer_base(bounds.max(), self.numeric_base),
+                );
+                push_metadata_separator(segments, ">");
+                push_metadata_number(
+                    segments,
+                    format_integer_base(default.min(), self.numeric_base),
+                );
+                push_metadata_text(segments, "..");
+                push_metadata_number(
+                    segments,
+                    format_integer_base(default.max(), self.numeric_base),
+                );
+                push_metadata_separator(segments, ">");
+                push_metadata_number(
+                    segments,
+                    format_integer_base(bounds.min(), self.numeric_base),
+                );
+            }
+
+            SettingKind::FloatRange { default, bounds } => {
+                push_metadata_number(segments, format_float_base(bounds.max(), self.numeric_base));
+                push_metadata_separator(segments, ">");
+                push_metadata_number(
+                    segments,
+                    format_float_base(default.min(), self.numeric_base),
+                );
+                push_metadata_text(segments, "..");
+                push_metadata_number(
+                    segments,
+                    format_float_base(default.max(), self.numeric_base),
+                );
+                push_metadata_separator(segments, ">");
+                push_metadata_number(segments, format_float_base(bounds.min(), self.numeric_base));
+            }
+
+            SettingKind::Bool { default } => {
+                push_metadata_text(segments, default.to_string());
+            }
+
+            SettingKind::String { default } => {
+                push_metadata_text(segments, *default);
+            }
+
+            SettingKind::Choice { default, choices } => {
+                let name = choices
+                    .iter()
+                    .find(|choice| choice.id == default)
+                    .map_or("?", |choice| choice.name);
+
+                push_metadata_text(segments, name);
+            }
+
+            SettingKind::ChoiceList { default, .. } => {
+                push_metadata_text(segments, format!("{} selected", default.len()));
+            }
+        }
     }
 }
 
@@ -750,20 +999,14 @@ fn describe_kind(kind: SettingKind) -> String {
         SettingKind::Integer { default, bounds } => {
             format!(
                 "default: {default}, range: {}",
-                bounds.map_or_else(
-                    || "unbounded".to_owned(),
-                    format_integer_range,
-                ),
+                bounds.map_or_else(|| "unbounded".to_owned(), format_integer_range,),
             )
         }
 
         SettingKind::Float { default, bounds } => {
             format!(
                 "default: {default}, range: {}",
-                bounds.map_or_else(
-                    || "unbounded".to_owned(),
-                    format_float_range,
-                ),
+                bounds.map_or_else(|| "unbounded".to_owned(), format_float_range,),
             )
         }
 
@@ -795,9 +1038,7 @@ fn describe_kind(kind: SettingKind) -> String {
             format!("default: {default:?}")
         }
 
-        SettingKind::ChoiceList { .. } => {
-            "default: choices".to_owned()
-        }
+        SettingKind::ChoiceList { .. } => "default: choices".to_owned(),
     }
 }
 
@@ -813,16 +1054,11 @@ fn format_float_range(range: ValueRange<f32>) -> String {
 // Range parser
 // =============================================================
 
-fn parse_range<T>(
-    input: &str,
-) -> Result<ValueRange<T>, &'static str>
+fn parse_range<T>(input: &str) -> Result<ValueRange<T>, &'static str>
 where
     T: std::str::FromStr + PartialOrd + Copy,
 {
-    let (min, max) = input
-        .trim()
-        .split_once("..")
-        .ok_or("Expected min..max")?;
+    let (min, max) = input.trim().split_once("..").ok_or("Expected min..max")?;
 
     if max.contains("..") {
         return Err("Invalid range");
@@ -831,6 +1067,200 @@ where
     let min = min.trim().parse::<T>().map_err(|_| "Invalid minimum")?;
     let max = max.trim().parse::<T>().map_err(|_| "Invalid maximum")?;
 
-    ValueRange::try_new(min, max)
-        .map_err(|_| "Minimum exceeds maximum")
+    ValueRange::try_new(min, max).map_err(|_| "Minimum exceeds maximum")
+}
+
+fn parse_integer_base(input: &str, base: NumericBase) -> Result<i64, &'static str> {
+    i64::from_str_radix(input.trim(), base.radix()).map_err(|_| "Invalid integer")
+}
+
+fn format_integer_base(value: i64, base: NumericBase) -> String {
+    match base {
+        NumericBase::Decimal => value.to_string(),
+        NumericBase::Hexadecimal => format!("{value:x}"),
+    }
+}
+
+fn parse_float_base(input: &str, base: NumericBase) -> Result<f32, &'static str> {
+    let input = input.trim();
+
+    if base == NumericBase::Decimal {
+        let value = input.parse::<f32>().map_err(|_| "Invalid number")?;
+
+        return if value.is_finite() {
+            Ok(value)
+        } else {
+            Err("Number must be finite")
+        };
+    }
+
+    let (negative, input) = match input.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, input),
+    };
+
+    if input.starts_with('+') || input.is_empty() {
+        return Err("Invalid hexadecimal number");
+    }
+
+    let (whole, fractional) = match input.split_once('.') {
+        Some((whole, fractional)) if !fractional.contains('.') => (whole, fractional),
+        Some(_) => return Err("Invalid hexadecimal number"),
+        None => (input, ""),
+    };
+
+    if whole.is_empty() && fractional.is_empty() {
+        return Err("Invalid hexadecimal number");
+    }
+
+    let whole = if whole.is_empty() {
+        0_u64
+    } else {
+        u64::from_str_radix(whole, 16).map_err(|_| "Invalid hexadecimal number")?
+    };
+
+    let mut fraction = 0.0_f64;
+    let mut place = 1.0_f64 / 16.0;
+
+    for character in fractional.chars() {
+        let digit = character.to_digit(16).ok_or("Invalid hexadecimal number")?;
+
+        fraction += digit as f64 * place;
+        place /= 16.0;
+    }
+
+    let sign = if negative { -1.0 } else { 1.0 };
+    let value = ((whole as f64 + fraction) * sign) as f32;
+
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("Number must be finite")
+    }
+}
+
+fn format_float_base(value: f32, base: NumericBase) -> String {
+    if base == NumericBase::Decimal {
+        let mut output = format!("{value:.3}");
+
+        while output.ends_with('0') {
+            output.pop();
+        }
+
+        if output.ends_with('.') {
+            output.pop();
+        }
+
+        return output;
+    }
+
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    let negative = value.is_sign_negative();
+    let absolute = value.abs() as f64;
+    let whole = absolute.trunc() as u64;
+    let mut fraction = absolute.fract();
+
+    let mut output = format!("{whole:x}");
+
+    if fraction > 0.0 {
+        output.push('.');
+
+        for _ in 0..6 {
+            fraction *= 16.0;
+
+            let digit = (fraction.floor() as usize).min(15);
+            output.push(HEX_DIGITS[digit] as char);
+
+            fraction -= digit as f64;
+
+            if fraction <= f64::EPSILON {
+                break;
+            }
+        }
+
+        while output.ends_with('0') {
+            output.pop();
+        }
+
+        if output.ends_with('.') {
+            output.pop();
+        }
+    }
+
+    if negative {
+        output.insert(0, '-');
+    }
+
+    output
+}
+
+fn parse_integer_range(input: &str, base: NumericBase) -> Result<ValueRange<i64>, &'static str> {
+    let (min, max) = input.trim().split_once("..").ok_or("Expected min..max")?;
+
+    if max.contains("..") {
+        return Err("Invalid range");
+    }
+
+    let min = parse_integer_base(min, base)?;
+    let max = parse_integer_base(max, base)?;
+
+    ValueRange::try_new(min, max).map_err(|_| "Minimum exceeds maximum")
+}
+
+fn parse_float_range(input: &str, base: NumericBase) -> Result<ValueRange<f32>, &'static str> {
+    let (min, max) = input.trim().split_once("..").ok_or("Expected min..max")?;
+
+    if max.contains("..") {
+        return Err("Invalid range");
+    }
+
+    let min = parse_float_base(min, base)?;
+    let max = parse_float_base(max, base)?;
+
+    ValueRange::try_new(min, max).map_err(|_| "Minimum exceeds maximum")
+}
+
+fn push_prompt_segment(
+    segments: &mut Vec<PromptSegment>,
+    text: impl Into<String>,
+    kind: PromptSegmentKind,
+) {
+    segments.push(PromptSegment {
+        text: text.into(),
+        kind,
+    });
+}
+
+fn push_metadata_number(
+    segments: &mut Vec<PromptSegment>,
+    value: impl Into<String>,
+) {
+    push_prompt_segment(
+        segments,
+        value,
+        PromptSegmentKind::MetadataNumber,
+    );
+}
+
+fn push_metadata_text(
+    segments: &mut Vec<PromptSegment>,
+    value: impl Into<String>,
+) {
+    push_prompt_segment(
+        segments,
+        value,
+        PromptSegmentKind::MetadataText,
+    );
+}
+
+fn push_metadata_separator(
+    segments: &mut Vec<PromptSegment>,
+    value: &str,
+) {
+    push_prompt_segment(
+        segments,
+        value,
+        PromptSegmentKind::MetadataSeparator,
+    );
 }

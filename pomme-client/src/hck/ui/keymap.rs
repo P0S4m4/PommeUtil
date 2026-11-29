@@ -1,4 +1,3 @@
-
 use winit::keyboard::KeyCode;
 
 // =============================================================
@@ -56,24 +55,16 @@ pub(super) static LOCAL_GROUP: BindingGroup = BindingGroup {
 // Root binding group
 // =============================================================
 
-pub(super) static NORMAL_BINDINGS: &[Binding] = &[
-    Binding {
-        key: KeyCode::Space,
-        name: "Local",
-        target: BindingTarget::Group(&LOCAL_GROUP),
-    },
-];
+pub(super) static NORMAL_BINDINGS: &[Binding] = &[Binding {
+    key: KeyCode::Space,
+    name: "Local",
+    target: BindingTarget::Group(&LOCAL_GROUP),
+}];
 
 pub(super) static ROOT_GROUP: BindingGroup = BindingGroup {
     name: "Root",
     bindings: NORMAL_BINDINGS,
 };
-
-pub(super) const PROMPT_BACKSPACE: KeyChord =
-    KeyChord::new(KeyCode::KeyQ, true, false);
-
-pub(super) const PROMPT_CLEAR: KeyChord =
-    KeyChord::new(KeyCode::KeyQ, true, true);
 
 // =============================================================
 // Key labels
@@ -170,34 +161,21 @@ impl KeyChord {
     }
 }
 
-pub(super) const GLOBAL_CANCEL: KeyChord =
-    KeyChord::new(KeyCode::KeyG, true, false);
-
-pub(super) const PROMPT_ERASE_LAST: KeyChord =
-    KeyChord::new(KeyCode::KeyQ, true, false);
-
-pub(super) const PROMPT_SUBMIT: KeyChord =
-    KeyChord::new(KeyCode::Space, true, false);
-
-pub(super) const PROMPT_PASTE: KeyChord =
-    KeyChord::new(KeyCode::KeyI, true, false);
-
-pub(super) const PROMPT_OPTIONS: KeyChord =
-    KeyChord::new(KeyCode::KeyO, true, false);
-
-pub(super) const PROMPT_SHOW_BINDINGS: KeyChord =
-    KeyChord::new(KeyCode::Slash, false, true);
-
-pub(super) const PROMPT_BOOL_TRUE: KeyChord =
-    KeyChord::new(KeyCode::KeyF, false, false);
-
-pub(super) const PROMPT_BOOL_FALSE: KeyChord =
-    KeyChord::new(KeyCode::KeyJ, false, false);
+pub(super) const GLOBAL_CANCEL: KeyChord = KeyChord::new(KeyCode::KeyG, true, false);
+pub(super) const PROMPT_SUBMIT: KeyChord = KeyChord::new(KeyCode::Space, true, false);
+pub(super) const PROMPT_PASTE: KeyChord = KeyChord::new(KeyCode::KeyI, true, false);
+pub(super) const PROMPT_OPTIONS: KeyChord = KeyChord::new(KeyCode::KeyO, true, false);
+pub(super) const PROMPT_BOOL_TRUE: KeyChord = KeyChord::new(KeyCode::KeyF, false, false);
+pub(super) const PROMPT_BOOL_FALSE: KeyChord = KeyChord::new(KeyCode::KeyJ, false, false);
+pub(super) const PROMPT_ERASE_LAST: KeyChord = KeyChord::new(KeyCode::KeyQ, true, false);
+pub(super) const PROMPT_CLEAR: KeyChord = KeyChord::new(KeyCode::KeyQ, true, true);
+pub(super) const PROMPT_SETTINGS: KeyChord = KeyChord::new(KeyCode::KeyS, true, false);
+pub(super) const PROMPT_SHOW_BINDINGS: KeyChord = KeyChord::new(KeyCode::Slash, true, true);
+pub(super) const PROMPT_BACKSPACE: KeyChord = KeyChord::new(KeyCode::KeyQ, true, false);
 
 // =============================================================
 // Universal argument
 // =============================================================
-
 
 const MAX_UNIVERSAL_ARGUMENT: u32 = 1_000_000;
 
@@ -343,11 +321,7 @@ pub(super) fn universal_digit(key: KeyCode) -> Option<u32> {
     }
 }
 
-fn apply_operator(
-    operator: UniversalOperator,
-    left: u32,
-    right: u32,
-) -> Option<u32> {
+fn apply_operator(operator: UniversalOperator, left: u32, right: u32) -> Option<u32> {
     match operator {
         UniversalOperator::Add => left.checked_add(right),
         UniversalOperator::Multiply => left.checked_mul(right),
