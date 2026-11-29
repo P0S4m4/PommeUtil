@@ -1,10 +1,10 @@
 use winit::keyboard::KeyCode;
 
 use super::keymap::{self, Binding, BindingAction, BindingGroup, BindingTarget};
-use super::prompt::PromptState;
+use super::prompt::{PromptHint, PromptSegment, PromptState};
 use crate::hck::ModuleManager;
-use crate::hck::objects::{ObjectId, ObjectOperations, ObjectResolver};
-use crate::hck::settings::SettingValue;
+use crate::hck::objects::{ObjectId, ObjectKind, ObjectOperations, ObjectResolver};
+use crate::hck::settings::{SettingKind, SettingValue};
 
 /// State of the HCK interface.
 pub struct HckUiState {
@@ -59,13 +59,23 @@ impl HckUiState {
     ///
     /// Navigation keys support OS key repeat. Actions such as
     /// toggling and activation only execute on the initial press.
-
     pub fn handle_key(
         &mut self,
         key: KeyCode,
         repeat: bool,
         alt: bool,
         shift: bool,
+        manager: &mut ModuleManager,
+    ) -> bool {
+        self.handle_key_with_text(key, repeat, alt, shift, None, manager)
+    }
+    pub fn handle_key_with_text(
+        &mut self,
+        key: KeyCode,
+        repeat: bool,
+        alt: bool,
+        shift: bool,
+        text: Option<&str>,
         manager: &mut ModuleManager,
     ) -> bool {
         if !self.open {
@@ -458,16 +468,16 @@ impl HckUiState {
         self.message.clone()
     }
 
-fn cancel_interaction(&mut self) {
-    self.binding_groups.clear();
-    self.binding_sequence.clear();
+    fn cancel_interaction(&mut self) {
+        self.binding_groups.clear();
+        self.binding_sequence.clear();
 
-    self.universal_argument = None;
-    self.pending_argument = None;
-    self.prompt = None;
+        self.universal_argument = None;
+        self.pending_argument = None;
+        self.prompt = None;
 
-    self.message.clear();
-}
+        self.message.clear();
+    }
 
     fn start_universal_argument(&mut self, shift: bool) {
         if self.universal_argument.is_none() {
@@ -651,15 +661,7 @@ impl NavigationState {
 
         // Single-choice enum values are selected with Enter.
         if view.selectable {
-            if let ObjectId::Choice {
-                module,
-                setting,
-                choice,
-            } = selected
-            {
-                let _ = manager.set_setting(module, setting, SettingValue::Choice(choice));
-            }
-
+            let _ = ObjectOperations::select(manager, selected);
             return;
         }
 
@@ -695,59 +697,7 @@ impl NavigationState {
             return;
         };
 
-        let Ok(view) = ObjectResolver.resolve(manager, selected) else {
-            return;
-        };
-
-        if !view.toggleable {
-            return;
-        }
-
-        match selected {
-            ObjectId::Module(module) => {
-                manager.toggle(module);
-            }
-
-            ObjectId::Setting { module, setting } => {
-                let current = manager
-                    .settings(module)
-                    .and_then(|store| store.get(setting))
-                    .and_then(|value| match value {
-                        SettingValue::Bool(value) => Some(*value),
-                        _ => None,
-                    });
-
-                if let Some(current) = current {
-                    let _ = manager.set_setting(module, setting, SettingValue::Bool(!current));
-                }
-            }
-
-            ObjectId::Choice {
-                module,
-                setting,
-                choice,
-            } => {
-                let current = manager
-                    .settings(module)
-                    .and_then(|store| store.get(setting))
-                    .and_then(|value| match value {
-                        SettingValue::ChoiceList(values) => Some(values.clone()),
-                        _ => None,
-                    });
-
-                if let Some(mut values) = current {
-                    if values.contains(&choice) {
-                        values.retain(|value| *value != choice);
-                    } else {
-                        values.push(choice);
-                    }
-
-                    let _ = manager.set_setting(module, setting, SettingValue::ChoiceList(values));
-                }
-            }
-
-            _ => {}
-        }
+        let _ = ObjectOperations::toggle(manager, selected);
     }
 
     /// Calculates the visible row range and keeps selection in view.
@@ -802,9 +752,16 @@ impl HckUiState {
                 selected.is_some_and(|view| view.toggleable)
             }
 
-            BindingTarget::Action(BindingAction::EditSelected) => {
-                selected.is_some_and(|view| view.editable)
-            }
+            BindingTarget::Action(BindingAction::EditSelected) => selected.is_some_and(|view| {
+                view.editable
+                    || (view.toggleable
+                        && matches!(
+                            view.kind,
+                            ObjectKind::Setting {
+                                value_kind: Some(SettingKind::Bool { .. })
+                            }
+                        ))
+            }),
         }
     }
 }

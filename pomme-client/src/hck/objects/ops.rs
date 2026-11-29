@@ -17,7 +17,6 @@ pub enum ObjectOperationError {
 pub struct ObjectOperations;
 
 impl ObjectOperations {
-    /// Changes the value of an editable object.
     pub fn set_value(
         manager: &mut ModuleManager,
         id: ObjectId,
@@ -27,7 +26,11 @@ impl ObjectOperations {
             .resolve(manager, id)
             .map_err(ObjectOperationError::Resolve)?;
 
-        if !view.editable {
+        // Boolean prompts are toggleable rather than editable.
+        let allowed = view.editable
+            || (view.toggleable && matches!(&value, SettingValue::Bool(_)));
+
+        if !allowed {
             return Err(ObjectOperationError::NotEditable(id));
         }
 
@@ -40,7 +43,6 @@ impl ObjectOperations {
             .map_err(ObjectOperationError::Setting)
     }
 
-    /// Toggles an object that advertises the toggleable capability.
     pub fn toggle(
         manager: &mut ModuleManager,
         id: ObjectId,
@@ -70,7 +72,11 @@ impl ObjectOperations {
                     .ok_or(ObjectOperationError::NotToggleable(id))?;
 
                 manager
-                    .set_setting(module, setting, SettingValue::Bool(!current))
+                    .set_setting(
+                        module,
+                        setting,
+                        SettingValue::Bool(!current),
+                    )
                     .map_err(ObjectOperationError::Setting)
             }
 
@@ -94,7 +100,11 @@ impl ObjectOperations {
                 }
 
                 manager
-                    .set_setting(module, setting, SettingValue::ChoiceList(values))
+                    .set_setting(
+                        module,
+                        setting,
+                        SettingValue::ChoiceList(values),
+                    )
                     .map_err(ObjectOperationError::Setting)
             }
 
@@ -102,7 +112,6 @@ impl ObjectOperations {
         }
     }
 
-    /// Selects a single-choice entry.
     pub fn select(
         manager: &mut ModuleManager,
         id: ObjectId,

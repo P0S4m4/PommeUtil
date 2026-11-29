@@ -1,21 +1,10 @@
-use crate::hck::{
-    ModuleManager,
-    objects::{
-        ObjectId,
-        ObjectKind,
-        ObjectResolver,
-        ObjectValue,
-    },
-    settings::ChoiceId,
-};
-
+use super::HckUiState;
+use super::keymap::{self, Binding};
+use crate::hck::ModuleManager;
+use crate::hck::objects::{ObjectId, ObjectKind, ObjectResolver, ObjectValue};
+use crate::hck::settings::ChoiceId;
 use crate::renderer::pipelines::menu_overlay::MenuElement;
 use crate::ui::text::TextSpan;
-
-use super::{
-    HckUiState,
-    keymap::{self, Binding},
-};
 
 const BG: [f32; 4] = [0.025, 0.032, 0.046, 0.94];
 const STATUS_BG: [f32; 4] = [0.12, 0.16, 0.22, 0.98];
@@ -47,6 +36,19 @@ const HINT_ROW_GAP: f32 = 1.0;
 
 const FONT_ADVANCE_RATIO: f32 = 0.6;
 
+const PROMPT_INPUT: [f32; 4] = [0.96, 0.97, 0.99, 1.0];
+const PROMPT_DIGIT: [f32; 4] = [0.88, 0.96, 0.90, 1.0];
+const PROMPT_MINUS: [f32; 4] = [0.96, 0.31, 0.36, 1.0];
+const PROMPT_POINT: [f32; 4] = [1.0, 0.66, 0.32, 1.0];
+const PROMPT_CURSOR: [f32; 4] = ACCENT;
+const PROMPT_ERROR: [f32; 4] = [1.0, 0.38, 0.40, 1.0];
+
+#[derive(Clone, Copy)]
+struct HintDisplay {
+    key: &'static str,
+    name: &'static str,
+}
+
 /// Builds the full-screen HCK overlay.
 ///
 /// `gui_scale` is intentionally ignored. HCK uses its own UI scale.
@@ -66,49 +68,60 @@ pub fn build(
 
     ui.navigation.reconcile(manager);
 
-let margin = 8.0;
+    let margin = 8.0;
 
-let message_y = screen_h - MESSAGE_HEIGHT;
+    let message_y = screen_h - MESSAGE_HEIGHT;
 
-// Resolve and wrap all available bindings.
-let binding_hints = ui.binding_hints(manager);
+    // Resolve and wrap all available bindings.
+    let hint_items: Vec<HintDisplay> = if let Some(prompt_hints) = ui.prompt_hints() {
+        prompt_hints
+            .iter()
+            .map(|hint| HintDisplay {
+                key: hint.key,
+                name: hint.name,
+            })
+            .collect()
+    } else {
+        ui.binding_hints(manager)
+            .into_iter()
+            .map(|binding| HintDisplay {
+                key: keymap::key_label(binding.key),
+                name: binding.name,
+            })
+            .collect()
+    };
 
-let hint_rows = wrap_binding_hints(
-    &binding_hints,
-    screen_w - margin * 2.0,
-);
+    let hint_rows = wrap_binding_hints(&hint_items, screen_w - margin * 2.0);
 
-let hint_height = if hint_rows.is_empty() {
-    0.0
-} else {
-    hint_rows.len() as f32 * LINE_HEIGHT
-        + hint_rows.len().saturating_sub(1) as f32 * HINT_ROW_GAP
-};
+    let hint_height = if hint_rows.is_empty() {
+        0.0
+    } else {
+        hint_rows.len() as f32 * LINE_HEIGHT
+            + hint_rows.len().saturating_sub(1) as f32 * HINT_ROW_GAP
+    };
 
-// One-pixel gap between every UI region.
-let hint_y = message_y - UI_GAP - hint_height;
+    // One-pixel gap between every UI region.
+    let hint_y = message_y - UI_GAP - hint_height;
 
-let status_y = if hint_rows.is_empty() {
-    message_y - UI_GAP - STATUS_HEIGHT
-} else {
-    hint_y - UI_GAP - STATUS_HEIGHT
-};
+    let status_y = if hint_rows.is_empty() {
+        message_y - UI_GAP - STATUS_HEIGHT
+    } else {
+        hint_y - UI_GAP - STATUS_HEIGHT
+    };
 
-let header_height = HEADER_HEIGHT;
+    let header_height = HEADER_HEIGHT;
 
-// Leave one pixel after the header.
-let canvas_y = header_height + UI_GAP;
+    // Leave one pixel after the header.
+    let canvas_y = header_height + UI_GAP;
 
-// Leave one pixel before the status bar.
-let canvas_bottom = status_y - UI_GAP;
+    // Leave one pixel before the status bar.
+    let canvas_bottom = status_y - UI_GAP;
 
-let row_height = ROW_HEIGHT;
+    let row_height = ROW_HEIGHT;
 
-let available_height = (canvas_bottom - canvas_y).max(0.0);
+    let available_height = (canvas_bottom - canvas_y).max(0.0);
 
-let visible_rows = (available_height / row_height)
-    .floor()
-    .max(1.0) as usize;
+    let visible_rows = (available_height / row_height).floor().max(1.0) as usize;
 
     let path = ui.navigation.path.clone();
     let children = ui.navigation.children(manager);
@@ -118,46 +131,38 @@ let visible_rows = (available_height / row_height)
         .and_then(|id| children.iter().position(|child| *child == id))
         .unwrap_or(0);
 
-    let visible_range = ui.navigation.visible_range(
-        children.len(),
-        selected_index,
-        visible_rows,
-    );
+    let visible_range = ui
+        .navigation
+        .visible_range(children.len(), selected_index, visible_rows);
 
     // -------------------------------------------------------------
     // Full-screen background
     // -------------------------------------------------------------
 
-    elements.push(rect(
-        0.0,
-        0.0,
-        screen_w,
-        screen_h,
-        BG,
-    ));
+    elements.push(rect(0.0, 0.0, screen_w, screen_h, BG));
 
     // -------------------------------------------------------------
     // Header / namespace
     // -------------------------------------------------------------
 
     let breadcrumb = path
-    .iter()
-    .skip(1)
-    .filter_map(|id| resolver.resolve(manager, *id).ok())
-    .map(|view| view.name)
-    .collect::<Vec<_>>()
-    .join(" / ");
+        .iter()
+        .skip(1)
+        .filter_map(|id| resolver.resolve(manager, *id).ok())
+        .map(|view| view.name)
+        .collect::<Vec<_>>()
+        .join(" / ");
 
-push_spans(
-    elements,
-    margin,
-    line_text_y(0.0),
-    vec![
-        make_span("HCK", ACCENT),
-        make_span("  ", MUTED),
-        make_span(breadcrumb, TEXT),
-    ],
-);
+    push_spans(
+        elements,
+        margin,
+        line_text_y(0.0),
+        vec![
+            make_span("HCK", ACCENT),
+            make_span("  ", MUTED),
+            make_span(breadcrumb, TEXT),
+        ],
+    );
 
     // Header separator.
     elements.push(rect(
@@ -186,28 +191,15 @@ push_spans(
             continue;
         };
 
-        let row_y = canvas_y
-            + (index - ui.navigation.scroll) as f32 * row_height;
+        let row_y = canvas_y + (index - ui.navigation.scroll) as f32 * row_height;
 
         let is_selected = selected == Some(id);
 
         if is_selected {
-            elements.push(rect(
-                0.0,
-                row_y,
-                screen_w,
-                row_height,
-                SELECTION_BG,
-            ));
+            elements.push(rect(0.0, row_y, screen_w, row_height, SELECTION_BG));
 
             // Left-side marker belongs to the selected row.
-            elements.push(rect(
-                0.0,
-                row_y,
-                ACCENT_WIDTH,
-                row_height,
-                ACCENT,
-            ));
+            elements.push(rect(0.0, row_y, ACCENT_WIDTH, row_height, ACCENT));
         }
 
         let prefix = if view.has_children { "> " } else { "  " };
@@ -222,13 +214,7 @@ push_spans(
             if is_selected { TEXT } else { MUTED },
         );
 
-        if let Some(value) = format_value(
-            &resolver,
-            manager,
-            id,
-            view.kind,
-            view.value,
-        ) {
+        if let Some(value) = format_value(&resolver, manager, id, view.kind, view.value) {
             push_text(
                 elements,
                 screen_w * 0.72,
@@ -246,153 +232,126 @@ push_spans(
     // Status bar / modeline
     // -------------------------------------------------------------
 
-    elements.push(rect(
-        0.0,
-        status_y,
-        screen_w,
-        STATUS_HEIGHT,
-        STATUS_BG,
-    ));
+    elements.push(rect(0.0, status_y, screen_w, STATUS_HEIGHT, STATUS_BG));
 
     // Vertical accent belongs to the status bar.
-    elements.push(rect(
-        0.0,
-        status_y,
-        ACCENT_WIDTH,
-        STATUS_HEIGHT,
-        ACCENT,
-    ));
+    elements.push(rect(0.0, status_y, ACCENT_WIDTH, STATUS_HEIGHT, ACCENT));
 
- let position = if children.is_empty() {
-    "0/0".to_owned()
-} else {
-    format!("{}/{}", selected_index + 1, children.len())
-};
+    let position = if children.is_empty() {
+        "0/0".to_owned()
+    } else {
+        format!("{}/{}", selected_index + 1, children.len())
+    };
 
-let selected_name = selected
-    .and_then(|id| resolver.resolve(manager, id).ok())
-    .map_or("", |view| view.name);
+    let selected_name = selected
+        .and_then(|id| resolver.resolve(manager, id).ok())
+        .map_or("", |view| view.name);
 
-// JetBrains Mono is monospaced, so its width is predictable.
-// This lets us right-align the selected object and position
-// without adding dependencies or exposing renderer internals.
-let right_text = if selected_name.is_empty() {
-    position
-} else {
-    format!("{selected_name}   {position}")
-};
+    // JetBrains Mono is monospaced, so its width is predictable.
+    // This lets us right-align the selected object and position
+    // without adding dependencies or exposing renderer internals.
+    let right_text = if selected_name.is_empty() {
+        position
+    } else {
+        format!("{selected_name}   {position}")
+    };
 
-let character_width = FONT_RASTER_SIZE * FONT_ADVANCE_RATIO;
+    let character_width = FONT_RASTER_SIZE * FONT_ADVANCE_RATIO;
 
-let right_width =
-    right_text.chars().count() as f32 * character_width;
+    let right_width = right_text.chars().count() as f32 * character_width;
 
-let right_x = (screen_w - margin - right_width)
-    .max(margin + 80.0);
+    let right_x = (screen_w - margin - right_width).max(margin + 80.0);
 
-// Left side: current mode.
-push_text(
-    elements,
-    margin,
-    line_text_y(status_y),
-    ui.mode_label().to_owned(),
-    FONT_SCALE,
-    [0.70, 0.84, 1.0, 1.0],
-);
-
-// Right side: selected object, followed by position.
-push_text(
-    elements,
-    right_x,
-    line_text_y(status_y),
-    right_text,
-    FONT_SCALE,
-    VALUE,
-);
-
-// -------------------------------------------------------------
-// Binding suggestions
-// -------------------------------------------------------------
-
-// -------------------------------------------------------------
-// Binding suggestions
-// -------------------------------------------------------------
-
-for (row_index, row) in hint_rows.iter().enumerate() {
-    let row_y = hint_y
-        + row_index as f32 * (LINE_HEIGHT + HINT_ROW_GAP);
-
-    // Each hint line has its own background, leaving the one-pixel
-    // separation between consecutive lines visible.
-    elements.push(rect(
-        0.0,
-        row_y,
-        screen_w,
-        LINE_HEIGHT,
-        STATUS_BG,
-    ));
-
-    let mut spans = Vec::new();
-
-    for binding in row {
-        spans.push(make_span(
-            keymap::key_label(binding.key),
-            ACCENT,
-        ));
-
-        spans.push(make_span(
-            format!(" {}", binding.name),
-            TEXT,
-        ));
-
-        spans.push(make_span(
-            "    ",
-            MUTED,
-        ));
-    }
-
-    push_spans(
+    // Left side: current mode.
+    push_text(
         elements,
         margin,
-        line_text_y(row_y),
-        spans,
+        line_text_y(status_y),
+        ui.mode_label().to_owned(),
+        FONT_SCALE,
+        [0.70, 0.84, 1.0, 1.0],
     );
-}
+
+    // Right side: selected object, followed by position.
+    push_text(
+        elements,
+        right_x,
+        line_text_y(status_y),
+        right_text,
+        FONT_SCALE,
+        VALUE,
+    );
+
+    // -------------------------------------------------------------
+    // Binding suggestions
+    // -------------------------------------------------------------
+
+    // -------------------------------------------------------------
+    // Binding suggestions
+    // -------------------------------------------------------------
+
+    for (row_index, row) in hint_rows.iter().enumerate() {
+        let row_y = hint_y + row_index as f32 * (LINE_HEIGHT + HINT_ROW_GAP);
+
+        // Each hint line has its own background, leaving the one-pixel
+        // separation between consecutive lines visible.
+        elements.push(rect(0.0, row_y, screen_w, LINE_HEIGHT, STATUS_BG));
+
+        let mut spans = Vec::new();
+
+        for binding in row {
+            spans.push(make_span(binding.key, ACCENT));
+
+            spans.push(make_span(format!(" {}", binding.name), TEXT));
+
+            spans.push(make_span("    ", MUTED));
+        }
+
+        push_spans(elements, margin, line_text_y(row_y), spans);
+    }
 
     // -------------------------------------------------------------
     // Message bar / minibuffer position
     // -------------------------------------------------------------
 
-    elements.push(rect(
-        0.0,
-        message_y,
-        screen_w,
-        MESSAGE_HEIGHT,
-        MESSAGE_BG,
-    ));
+    elements.push(rect(0.0, message_y, screen_w, MESSAGE_HEIGHT, MESSAGE_BG));
 
-    // No prompt marker and no cursor unless an actual prompt is active.
-let message = ui.message_line();
+    if let Some(segments) = ui.prompt_segments() {
+        let spans = segments
+            .into_iter()
+            .map(|segment| {
+                let color = match segment.kind {
+                    super::prompt::PromptSegmentKind::Label => MUTED,
+                    super::prompt::PromptSegmentKind::Input => PROMPT_INPUT,
+                    super::prompt::PromptSegmentKind::Digit => PROMPT_DIGIT,
+                    super::prompt::PromptSegmentKind::Minus => PROMPT_MINUS,
+                    super::prompt::PromptSegmentKind::Point => PROMPT_POINT,
+                    super::prompt::PromptSegmentKind::Cursor => PROMPT_CURSOR,
+                    super::prompt::PromptSegmentKind::Error => PROMPT_ERROR,
+                };
 
-if !message.is_empty() {
-    push_text(
-        elements,
-        margin,
-        line_text_y(message_y),
-        message,
-        FONT_SCALE,
-        MUTED,
-    );
+                make_span(segment.text, color)
+            })
+            .collect();
+
+        push_spans(elements, margin, line_text_y(message_y), spans);
+    } else {
+        let message = ui.message_line();
+
+        if !message.is_empty() {
+            push_text(
+                elements,
+                margin,
+                line_text_y(message_y),
+                message,
+                FONT_SCALE,
+                MUTED,
+            );
+        }
+    }
 }
-}
 
-fn rect(
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    color: [f32; 4],
-) -> MenuElement {
+fn rect(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> MenuElement {
     MenuElement::Rect {
         x,
         y,
@@ -447,17 +406,13 @@ fn format_value(
     match value {
         ObjectValue::None => None,
 
-        ObjectValue::Bool(value) => {
-            Some(if value { "[x]" } else { "[ ]" }.to_owned())
-        }
+        ObjectValue::Bool(value) => Some(if value { "[x]" } else { "[ ]" }.to_owned()),
 
         ObjectValue::Integer(value) => Some(value.to_string()),
 
         ObjectValue::Float(value) => Some(format_float(value)),
 
-        ObjectValue::IntegerRange(value) => {
-            Some(format!("{}..{}", value.min(), value.max()))
-        }
+        ObjectValue::IntegerRange(value) => Some(format!("{}..{}", value.min(), value.max())),
 
         ObjectValue::FloatRange(value) => Some(format!(
             "{}..{}",
@@ -465,13 +420,9 @@ fn format_value(
             format_float(value.max()),
         )),
 
-        ObjectValue::Choice(choice) => {
-            choice_name(resolver, manager, object, choice)
-        }
+        ObjectValue::Choice(choice) => choice_name(resolver, manager, object, choice),
 
-        ObjectValue::ChoiceList(values) => {
-            Some(format!("{} selected", values.len()))
-        }
+        ObjectValue::ChoiceList(values) => Some(format!("{} selected", values.len())),
 
         ObjectValue::String(value) => Some(value.to_owned()),
 
@@ -493,8 +444,7 @@ fn choice_name(
         .into_iter()
         .find_map(|id| match id {
             ObjectId::Choice {
-                choice: current,
-                ..
+                choice: current, ..
             } if current == choice => resolver
                 .resolve(manager, id)
                 .ok()
@@ -518,10 +468,7 @@ fn format_float(value: f32) -> String {
     result
 }
 
-fn make_span(
-    text: impl Into<String>,
-    color: [f32; 4],
-) -> TextSpan {
+fn make_span(text: impl Into<String>, color: [f32; 4]) -> TextSpan {
     let mut span = TextSpan::new(text.into(), color);
 
     span.font = Some("hck:default".to_owned());
@@ -529,12 +476,7 @@ fn make_span(
     span
 }
 
-fn push_spans(
-    elements: &mut Vec<MenuElement>,
-    x: f32,
-    y: f32,
-    spans: Vec<TextSpan>,
-) {
+fn push_spans(elements: &mut Vec<MenuElement>, x: f32, y: f32, spans: Vec<TextSpan>) {
     elements.push(MenuElement::McText {
         x: x.round(),
         y: y.round(),
@@ -562,10 +504,7 @@ fn line_text_y(line_top: f32) -> f32 {
 ///
 /// Width estimation uses JetBrains Mono's monospaced advance.
 /// Every binding stays together on one line.
-fn wrap_binding_hints(
-    bindings: &[&'static Binding],
-    max_width: f32,
-) -> Vec<Vec<&'static Binding>> {
+fn wrap_binding_hints(bindings: &[HintDisplay], max_width: f32) -> Vec<Vec<HintDisplay>> {
     if bindings.is_empty() {
         return Vec::new();
     }
@@ -573,25 +512,20 @@ fn wrap_binding_hints(
     let character_width = FONT_RASTER_SIZE * FONT_ADVANCE_RATIO;
     let max_width = max_width.max(character_width);
 
-    let mut rows: Vec<Vec<&'static Binding>> = Vec::new();
+    let mut rows: Vec<Vec<HintDisplay>> = Vec::new();
     let mut current_row = Vec::new();
     let mut current_width = 0.0_f32;
 
     for binding in bindings {
-        let key_width =
-            keymap::key_label(binding.key).chars().count();
-
+        let key_width = binding.key.chars().count();
         let name_width = binding.name.chars().count();
 
-        // key + space + name + four separator spaces
+        // Key + space + name + four separator spaces.
         let character_count = key_width + 1 + name_width + 4;
 
-        let item_width =
-            character_count as f32 * character_width;
+        let item_width = character_count as f32 * character_width;
 
-        if !current_row.is_empty()
-            && current_width + item_width > max_width
-        {
+        if !current_row.is_empty() && current_width + item_width > max_width {
             rows.push(std::mem::take(&mut current_row));
             current_width = 0.0;
         }
@@ -605,4 +539,4 @@ fn wrap_binding_hints(
     }
 
     rows
-}
+ }

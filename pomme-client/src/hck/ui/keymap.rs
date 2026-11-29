@@ -69,6 +69,12 @@ pub(super) static ROOT_GROUP: BindingGroup = BindingGroup {
     bindings: NORMAL_BINDINGS,
 };
 
+pub(super) const PROMPT_BACKSPACE: KeyChord =
+    KeyChord::new(KeyCode::KeyQ, true, false);
+
+pub(super) const PROMPT_CLEAR: KeyChord =
+    KeyChord::new(KeyCode::KeyQ, true, true);
+
 // =============================================================
 // Key labels
 // =============================================================
