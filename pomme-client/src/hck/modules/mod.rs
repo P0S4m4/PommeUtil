@@ -2,28 +2,37 @@ use super::settings::SettingSpec;
 use crate::app::input::InputKey;
 
 // TODO: pub?
+mod combat;
+mod exploit;
+mod fun;
+mod misc;
+mod movement;
+mod player;
 mod render;
+mod world;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModuleGroupId {
     Combat,
-    Render,
-    World,
+    Exploit,
+    Fun,
     Misc,
     Movement,
-    Fun,
-    Exploit,
+    Player,
+    Render,
+    World,
 }
 impl ModuleGroupId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Combat => "Combat",
-            Self::Render => "Render",
-            Self::World => "World",
+            Self::Exploit => "Exploit",
+            Self::Fun => "Fun",
             Self::Misc => "Misc",
             Self::Movement => "Movement",
-            Self::Fun => "Fun",
-            Self::Exploit => "Exploit",
+            Self::Player => "Player",
+            Self::Render => "Render",
+            Self::World => "World",
         }
     }
 }
@@ -65,10 +74,40 @@ pub struct Module {
     pub hooks: ModuleHooks,
 }
 
-pub const GROUPS: &[ModuleGroup] = &[ModuleGroup {
-    id: ModuleGroupId::Render,
-    modules: render::MODULES,
-}];
+pub const GROUPS: &[ModuleGroup] = &[
+    ModuleGroup {
+        id: ModuleGroupId::Combat,
+        modules: combat::MODULES,
+    },
+    ModuleGroup {
+        id: ModuleGroupId::Exploit,
+        modules: exploit::MODULES,
+    },
+    ModuleGroup {
+        id: ModuleGroupId::Fun,
+        modules: fun::MODULES,
+    },
+    ModuleGroup {
+        id: ModuleGroupId::Misc,
+        modules: movement::MODULES,
+    },
+    ModuleGroup {
+        id: ModuleGroupId::Movement,
+        modules: movement::MODULES,
+    },
+    ModuleGroup {
+        id: ModuleGroupId::Player,
+        modules: player::MODULES,
+    },
+    ModuleGroup {
+        id: ModuleGroupId::Render,
+        modules: render::MODULES,
+    },
+    ModuleGroup {
+        id: ModuleGroupId::World,
+        modules: world::MODULES,
+    },
+];
 
 // TODO: own iter for each module group?
 pub fn iter() -> impl Iterator<Item = &'static Module> {

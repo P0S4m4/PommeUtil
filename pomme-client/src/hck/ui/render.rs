@@ -174,8 +174,8 @@ push_spans(
             ));
         }
 
-        let prefix = if is_selected { "> " } else { "  " };
-        let suffix = if view.has_children { "  >" } else { "" };
+        let prefix = if view.has_children { "> " } else { "  " };
+        let suffix = "";
 
         push_text(
             elements,
