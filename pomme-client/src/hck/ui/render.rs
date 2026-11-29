@@ -25,15 +25,19 @@ const TEXT: [f32; 4] = [0.88, 0.91, 0.96, 1.0];
 const MUTED: [f32; 4] = [0.56, 0.62, 0.71, 1.0];
 const VALUE: [f32; 4] = [0.63, 0.84, 0.72, 1.0];
 
-const SCALE: f32 = 1.0;
 const FONT_RASTER_SIZE: f32 = 12.0;
 const FONT_SCALE: f32 = 8.0;
 
 const LINE_HEIGHT: f32 = 24.0;
+
 const HEADER_HEIGHT: f32 = LINE_HEIGHT;
 const ROW_HEIGHT: f32 = LINE_HEIGHT;
 const STATUS_HEIGHT: f32 = LINE_HEIGHT;
 const MESSAGE_HEIGHT: f32 = LINE_HEIGHT;
+
+const HORIZONTAL_PADDING: f32 = 8.0;
+const ACCENT_WIDTH: f32 = 2.0;
+const SEPARATOR_HEIGHT: f32 = 1.0;
 
 /// Builds the full-screen HCK overlay.
 ///
@@ -54,17 +58,17 @@ pub fn build(
 
     ui.navigation.reconcile(manager);
 
-    let margin = line_text_y(0.0);
+let margin = HORIZONTAL_PADDING;
 
-    // The two bottom rows are reserved independently of Pomme's GUI scale.
-    let message_y = screen_h - MESSAGE_HEIGHT;
+let message_y = screen_h - MESSAGE_HEIGHT;
 let status_y = message_y - STATUS_HEIGHT;
 
 let header_height = HEADER_HEIGHT;
-    let canvas_y = header_height;
-    let canvas_bottom = status_y;
+let canvas_y = header_height;
+let canvas_bottom = status_y;
 
-    let row_height = line_text_y(ROW_HEIGHT);
+// This is a height, not a text position.
+let row_height = ROW_HEIGHT;
     let available_height = (canvas_bottom - canvas_y).max(0.0);
 
     let visible_rows = (available_height / row_height)
@@ -111,7 +115,7 @@ let header_height = HEADER_HEIGHT;
 push_spans(
     elements,
     margin,
-    8.0,
+    line_text_y(0.0),
     vec![
         make_span("HCK", ACCENT),
         make_span("  ", MUTED),
@@ -122,9 +126,9 @@ push_spans(
     // Header separator.
     elements.push(rect(
         0.0,
-        header_height - SCALE,
+        header_height - SEPARATOR_HEIGHT,
         screen_w,
-        SCALE,
+        SEPARATOR_HEIGHT,
         STATUS_BG,
     ));
 
@@ -164,7 +168,7 @@ push_spans(
             elements.push(rect(
                 0.0,
                 row_y,
-                line_text_y(0.0),
+                ACCENT_WIDTH,
                 row_height,
                 ACCENT,
             ));
@@ -218,7 +222,7 @@ push_spans(
     elements.push(rect(
         0.0,
         status_y,
-        line_text_y(0.0),
+        ACCENT_WIDTH,
         STATUS_HEIGHT,
         ACCENT,
     ));
@@ -236,22 +240,12 @@ push_spans(
 push_spans(
     elements,
     margin,
-    status_y + 4.0,
+    line_text_y(status_y),
     vec![
-        make_span(
-            "NORMAL",
-            [0.70, 0.84, 1.0, 1.0],
-        ),
-        make_span("  ", TEXT),
-        make_span("Modules", TEXT),
-        make_span(
-            format!("  {selected_name}"),
-            MUTED,
-        ),
-        make_span(
-            format!("  {position}"),
-            VALUE,
-        ),
+        make_span("NORMAL", [0.70, 0.84, 1.0, 1.0]),
+        make_span("  Modules", TEXT),
+        make_span(format!("  {selected_name}"), MUTED),
+        make_span(format!("  {position}"), VALUE),
     ],
 );
 
@@ -274,7 +268,7 @@ push_spans(
             margin,
             line_text_y(message_y),
             ui.message().to_owned(),
-            FONT_RASTER_SIZE,
+            FONT_SCALE,
             MUTED,
         );
     }
@@ -313,15 +307,13 @@ fn push_text(
 
     span.font = Some("hck:default".to_owned());
 
-    // TextSpans normally draws Minecraft-style shadows. We don't want them.
-    span.shadow_color = Some([0.0, 0.0, 0.0, 0.0]);
-
-    elements.push(MenuElement::TextSpans {
-        x,
-        y,
+    elements.push(MenuElement::McText {
+        x: x.round(),
+        y: y.round(),
         spans: vec![span],
         scale,
         centered: false,
+        shadow: false,
     });
 }
 
@@ -421,7 +413,6 @@ fn make_span(
     let mut span = TextSpan::new(text.into(), color);
 
     span.font = Some("hck:default".to_owned());
-    span.shadow_color = Some([0.0, 0.0, 0.0, 0.0]);
 
     span
 }
@@ -432,12 +423,13 @@ fn push_spans(
     y: f32,
     spans: Vec<TextSpan>,
 ) {
-    elements.push(MenuElement::TextSpans {
-        x,
-        y,
+    elements.push(MenuElement::McText {
+        x: x.round(),
+        y: y.round(),
         spans,
         scale: FONT_SCALE,
         centered: false,
+        shadow: false,
     });
 }
 

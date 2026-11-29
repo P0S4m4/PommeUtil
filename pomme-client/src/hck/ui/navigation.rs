@@ -21,7 +21,7 @@ impl Default for HckUiState {
         Self {
             open: false,
             navigation: NavigationState::default(),
-            message: "".to_owned(),
+            message: "Test".to_owned(),
         }
     }
 }
