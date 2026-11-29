@@ -25,7 +25,7 @@ const TEXT: [f32; 4] = [0.88, 0.91, 0.96, 1.0];
 const MUTED: [f32; 4] = [0.56, 0.62, 0.71, 1.0];
 const VALUE: [f32; 4] = [0.63, 0.84, 0.72, 1.0];
 
-const FONT_RASTER_SIZE: f32 = 12.0;
+const FONT_RASTER_SIZE: f32 = 15.0;
 const FONT_SCALE: f32 = 8.0;
 
 const LINE_HEIGHT: f32 = 24.0;
@@ -58,7 +58,7 @@ pub fn build(
 
     ui.navigation.reconcile(manager);
 
-let margin = line_text_y(0.0);
+let margin = 8.0;
 
 let message_y = screen_h - MESSAGE_HEIGHT;
 let status_y = message_y - STATUS_HEIGHT;
@@ -434,6 +434,15 @@ fn push_spans(
 }
 
 const FONT_CELL_HEIGHT: f32 = 8.0;
+const FONT_ASCENT_RATIO: f32 = 0.73;
+const FONT_DESCENT_RATIO: f32 = 0.18;
+const FONT_BASELINE: f32 = 7.0;
+
 fn line_text_y(line_top: f32) -> f32 {
-    (line_top + (LINE_HEIGHT - FONT_CELL_HEIGHT) * 0.5).round()
+    let ascent = FONT_RASTER_SIZE * FONT_ASCENT_RATIO;
+    let descent = FONT_RASTER_SIZE * FONT_DESCENT_RATIO;
+
+    let baseline = (LINE_HEIGHT - ascent - descent) * 0.5 + ascent;
+
+    (line_top + baseline - FONT_BASELINE).round()
 }
