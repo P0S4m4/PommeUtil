@@ -1,3 +1,4 @@
+use super::settings::SettingSpec;
 use crate::app::input::InputKey;
 
 // TODO: pub?
@@ -45,6 +46,11 @@ impl ModuleId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingId {
+    RenderFullBrightStrength,
+}
+
 #[derive(Clone, Copy)]
 pub struct ModuleHooks {
     pub lightmap: Option<render::LightmapHook>,
@@ -55,6 +61,7 @@ pub struct Module {
     pub name: &'static str,
     pub desc: &'static str,
     pub default_bind: Option<InputKey>,
+    pub settings: &'static [SettingSpec],
     pub hooks: ModuleHooks,
 }
 
