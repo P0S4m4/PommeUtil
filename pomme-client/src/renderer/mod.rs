@@ -996,9 +996,9 @@ impl Renderer {
         let terrain = |pack: &mut PackRenderer, geometry, view| {
             if let Some((pass, _)) = pack.begin_geometry(device, encoder, frame, geometry) {
                 pass.set_bind_group(3, pack.atlas_group);
-                for (layer, cutout) in [(Layer::Solid, false), (Layer::Cutout, true)] {
+                for layer in [Layer::Solid, Layer::Cutout] {
                     chunks.draw_indirect(&pass, frame, layer, view);
-                    moving_blocks.draw(&pass, frame, cutout);
+                    moving_blocks.draw(&pass, frame, layer);
                 }
                 pack.end_geometry(encoder, pass, geometry);
             }
@@ -1006,7 +1006,8 @@ impl Renderer {
         let water = |pack: &mut PackRenderer, geometry, view| {
             if let Some((pass, _)) = pack.begin_geometry(device, encoder, frame, geometry) {
                 pass.set_bind_group(3, pack.atlas_group);
-                chunks.draw_indirect(&pass, frame, Layer::Water, view);
+                chunks.draw_indirect(&pass, frame, Layer::Translucent, view);
+                moving_blocks.draw(&pass, frame, Layer::Translucent);
                 pack.end_geometry(encoder, pass, geometry);
             }
         };
@@ -1775,7 +1776,7 @@ impl Renderer {
         self.camera.set_render_distance(render_distance);
         let held_items = held_items
             .map(|held| held.map(|(name, stack)| self.held_item(name, &stack, player_team_color)));
-        let item_entities = &*self.with_mob_held_items(item_entities, entities);
+        let item_entities = &*self.with_mob_layers(block_render, item_entities, entities);
         sky.fog_color = fog::fog_color(&sky, self.camera.forward(), render_distance);
         // Vanilla clears to the fog colour, which shows below the sky disc's
         // rim; underwater, the water fog colour.
@@ -2166,15 +2167,30 @@ impl Renderer {
     }
 
     /// `item_entities` plus the items `entities` hold (vanilla
-    /// `ItemInHandLayer`), which draw with them.
+    /// `ItemInHandLayer`) and their block layers, which draw with them.
     // TODO: the holder's team colour for `team` tints.
-    fn with_mob_held_items<'a>(
+    fn with_mob_layers<'a>(
         &mut self,
+        block_render: BlockRenderView<'_>,
         item_entities: &'a [pipelines::item_entity::ItemRenderInfo],
         entities: &[EntityRenderInfo],
     ) -> std::borrow::Cow<'a, [pipelines::item_entity::ItemRenderInfo]> {
         let anchor = self.camera_anchor();
         let mut items = std::borrow::Cow::Borrowed(item_entities);
+        for info in entities {
+            let Some(block) = info
+                .layer_block
+                .and_then(|state| self.block_model(block_render, state))
+            else {
+                continue;
+            };
+            let (poses, overlay) = self.entity_renderer.block_layer_poses(info, anchor);
+            for pose in poses {
+                items
+                    .to_mut()
+                    .push(block.submit(pose, info.light, overlay, info.outline_color));
+            }
+        }
         let holders = entities
             .iter()
             .filter(|info| info.held_items.iter().any(Option::is_some));
@@ -2251,23 +2267,39 @@ impl Renderer {
     ) -> Option<pipelines::item_entity::BlockModel> {
         let table = view.block_state_table();
         let mesh: Arc<str> = format!("block_state/{}/{}", table.version(), state.id()).into();
-        if self.item_entity_pipeline.mesh_info(&mesh).is_none() {
-            let seed = crate::world::block::render_assets::ModelSeed::Fixed(42);
-            let quads = view.model_quads(state, seed)?;
-            self.item_entity_pipeline.ensure_quads_mesh(
-                &self.ctx.device,
-                &mesh,
-                quads.into_iter(),
-                &self.atlas.uv_map,
-            );
-        }
+        let seed = crate::world::block::render_assets::ModelSeed::Fixed(42);
+        let quads = view.model_quads(state, seed)?;
+        self.item_entity_pipeline.ensure_quads_mesh(
+            &self.ctx.device,
+            &mesh,
+            quads.iter().copied(),
+            &self.atlas.uv_map,
+        );
+        let tints = view.display_tints(state, &quads).into();
         let data = table.block_state_data(state);
         let emitted = if data.render().emissive_rendering {
             LightLevels::FULL_BRIGHT
         } else {
             LightLevels::new(0, data.light_props().emission)
         };
-        Some(pipelines::item_entity::BlockModel { mesh, emitted })
+        Some(pipelines::item_entity::BlockModel {
+            mesh,
+            emitted,
+            tints,
+        })
+    }
+
+    /// `BlockModelResolver.updateForItemFrame`: the frame's model, from its
+    /// fake block state's `map=false` variant.
+    // TODO: `map=true` once the client keeps maps.
+    pub fn item_frame_model(&mut self, glow: bool) -> pipelines::item_entity::BlockModel {
+        let mesh = crate::world::block::model::item_frame_model_key(glow);
+        self.ensure_item_mesh(mesh);
+        pipelines::item_entity::BlockModel {
+            mesh: mesh.into(),
+            emitted: LightLevels::new(0, 0),
+            tints: Arc::from([]),
+        }
     }
 
     pub fn ensure_item_mesh(&mut self, name: &str) -> pipelines::item_entity::ItemMeshInfo {
@@ -2714,11 +2746,11 @@ impl Renderer {
                         self.chunk_pipeline.bind(&mut pass, frame, false);
                         self.chunk_buffers
                             .draw_indirect(&pass, frame, Layer::Solid, View::Camera);
-                        self.moving_block_buffers.draw(&pass, frame, false);
+                        self.moving_block_buffers.draw(&pass, frame, Layer::Solid);
                         self.chunk_pipeline.bind(&mut pass, frame, true);
                         self.chunk_buffers
                             .draw_indirect(&pass, frame, Layer::Cutout, View::Camera);
-                        self.moving_block_buffers.draw(&pass, frame, true);
+                        self.moving_block_buffers.draw(&pass, frame, Layer::Cutout);
                     }
                     let cull_ms = t_cull.elapsed().as_secs_f32() * 1000.0;
                     self.gpu_stamp(&encoder, frame, "terrain");
@@ -2833,15 +2865,23 @@ impl Renderer {
 
                     self.entity_renderer.draw_water_masks(&mut pass, frame);
 
-                    // Translucent water draws after opaque terrain and entities so it
-                    // blends over them; depth-tested (occluded by geometry in front)
-                    // but doesn't write depth.
+                    // Translucent terrain draws after opaque terrain and entities
+                    // so it blends over them; depth-tested (occluded by geometry
+                    // in front) but doesn't write depth.
+                    // TODO: vanilla writes depth here and sorts its translucent
+                    // quads back to front.
                     if vanilla_terrain {
-                        self.chunk_pipeline.bind_water(&mut pass, frame);
-                        self.chunk_buffers
-                            .draw_indirect(&pass, frame, Layer::Water, View::Camera);
+                        self.chunk_pipeline.bind_translucent(&mut pass, frame);
+                        self.chunk_buffers.draw_indirect(
+                            &pass,
+                            frame,
+                            Layer::Translucent,
+                            View::Camera,
+                        );
+                        self.moving_block_buffers
+                            .draw(&pass, frame, Layer::Translucent);
                     }
-                    self.gpu_stamp(&encoder, frame, "water");
+                    self.gpu_stamp(&encoder, frame, "translucent");
 
                     // Clouds draw after opaque world geometry (so terrain occludes
                     // them) and before weather, depth-tested against the scene.

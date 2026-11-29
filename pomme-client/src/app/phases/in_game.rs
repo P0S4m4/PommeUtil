@@ -5126,6 +5126,7 @@ if core.hck_ui.is_open() {
                     golem_offer_flower_ticks: extras.golem_offer_flower_ticks,
                     body_transform: extras.body_transform,
                     white_overlay_progress: extras.white_overlay_progress,
+                    layer_block: layer_block(e, game.block_registry.block_state_table()),
                     age_in_ticks: e.age_in_ticks as f32 + partial_tick,
                     attack_time: e.swing_progress(partial_tick),
                     // `EnderDragonRenderer.affectedByCulling`.
@@ -5420,6 +5421,29 @@ if core.hck_ui.is_open() {
                     return None;
                 }
                 let props = block_state_data.properties();
+                let banner = crate::world::block_entity::BannerBlock::of(id, props);
+                let banner_render = |banner: crate::world::block_entity::BannerBlock,
+                                     be: &crate::world::block_entity::StoredBlockEntity,
+                                     pos: BlockPos| {
+                    let layer = |asset_id, color| (asset_id, dye_color_tint(color));
+                    let patterns =
+                        crate::world::block_entity::banner_layers(&be.nbt, &game.registries)
+                            .into_iter()
+                            .map(|pattern| layer(pattern.asset_id, pattern.color));
+                    crate::renderer::pipelines::block_entity::BannerRender {
+                        phase: crate::world::block_entity::banner_phase(
+                            pos,
+                            game.sky_state.game_time as i64,
+                            partial_tick,
+                        ),
+                        layers: std::iter::once(layer(
+                            crate::renderer::pipelines::block_entity::BANNER_PATTERN_BASE.into(),
+                            banner.color,
+                        ))
+                        .chain(patterns)
+                        .collect(),
+                    }
+                };
                 let variant = block_entity::variant_for_block(be.kind, id, props);
                 let yaw = block_entity::yaw_for_block(be.kind, props);
                 let openness_at = |p: &BlockPos| {
@@ -5457,7 +5481,11 @@ if core.hck_ui.is_open() {
                         lid_open,
                         light,
                         placement: crate::world::block_entity::SignBlock::of(id, props)
-                            .map(|sign| (sign.model_index(), sign.body_transformation())),
+                            .map(|sign| (sign.model_index(), sign.body_transformation()))
+                            .or_else(|| {
+                                banner.map(|banner| (banner.model_index(), banner.transformation()))
+                            }),
+                        banner: banner.map(|banner| banner_render(banner, be, *pos)),
                     },
                 ))
             })
@@ -6873,6 +6901,30 @@ fn copper_golem_extras(e: &crate::entity::LivingEntity, alpha: f32) -> EntityExt
             drop_no_item: interaction(4),
         },
         ..Default::default()
+    }
+}
+
+/// The block a mob's block layer draws (`extractRenderState`): an
+/// enderman's carried block, a mooshroom's mushroom
+/// (`MushroomCow.Variant.getBlockState`), a snow golem's carved pumpkin.
+fn layer_block(
+    e: &crate::entity::LivingEntity,
+    table: crate::world::block::BlockStateTable,
+) -> Option<pomme_block::BlockState> {
+    match e.entity_type {
+        EntityKind::Enderman => e.carried_block.and_then(|id| table.try_state(id)),
+        EntityKind::Mooshroom => {
+            let mushroom = if e.variant == 1 {
+                "brown_mushroom"
+            } else {
+                "red_mushroom"
+            };
+            table.state_with(mushroom, &[])
+        }
+        EntityKind::SnowGolem if e.has_pumpkin => {
+            table.state_with("carved_pumpkin", &[("facing", "north")])
+        }
+        _ => None,
     }
 }
 
