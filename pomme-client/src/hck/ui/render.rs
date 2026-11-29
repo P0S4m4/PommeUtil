@@ -295,7 +295,7 @@ push_text(
     elements,
     margin,
     line_text_y(status_y),
-    "NORMAL".to_owned(),
+    ui.mode_label().to_owned(),
     FONT_SCALE,
     [0.70, 0.84, 1.0, 1.0],
 );

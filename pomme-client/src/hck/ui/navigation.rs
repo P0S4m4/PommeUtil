@@ -1,8 +1,9 @@
 use winit::keyboard::KeyCode;
 
 use super::keymap::{self, Binding, BindingAction, BindingGroup, BindingTarget};
+use super::prompt::PromptState;
 use crate::hck::ModuleManager;
-use crate::hck::objects::{ObjectId, ObjectResolver};
+use crate::hck::objects::{ObjectId, ObjectOperations, ObjectResolver};
 use crate::hck::settings::SettingValue;
 
 /// State of the HCK interface.
@@ -18,6 +19,7 @@ pub struct HckUiState {
     universal_argument: Option<keymap::UniversalArgument>,
     /// Completed argument waiting for the next action.
     pending_argument: Option<u32>,
+    prompt: Option<PromptState>,
 }
 
 impl Default for HckUiState {
@@ -30,6 +32,7 @@ impl Default for HckUiState {
             binding_sequence: Vec::new(),
             universal_argument: None,
             pending_argument: None,
+            prompt: None,
         }
     }
 }
@@ -83,6 +86,43 @@ impl HckUiState {
 
         if alt && key == keymap::GLOBAL_CANCEL.key && !repeat {
             self.cancel_interaction();
+            return false;
+        }
+
+        // -------------------------------------------------------------
+        // Active prompt
+        // -------------------------------------------------------------
+
+        if self.prompt.is_some() {
+            // Escape cancels the prompt, but leaves HCK open.
+            if key == KeyCode::Escape && !repeat {
+                self.prompt = None;
+                self.message.clear();
+                return false;
+            }
+
+            // Alt+Space submits the current value.
+            if alt && !shift && key == keymap::PROMPT_SUBMIT.key && !repeat {
+                self.submit_prompt(manager);
+                return false;
+            }
+
+            // Alt+Q erases the previous word.
+            if alt && !shift && key == keymap::PROMPT_ERASE_LAST.key && !repeat {
+                if let Some(prompt) = &mut self.prompt {
+                    prompt.erase_previous_word();
+                }
+                return false;
+            }
+
+            // Other Alt shortcuts do not enter the prompt buffer.
+            if !alt {
+                if let Some(prompt) = &mut self.prompt {
+                    prompt.handle_key(key);
+                }
+            }
+
+            // A prompt is modal: never pass its keys to navigation or bindings.
             return false;
         }
 
@@ -358,7 +398,21 @@ impl HckUiState {
             BindingAction::EditSelected => {
                 self.pending_argument = None;
 
-                self.message = "Value editing will be available through prompts".to_owned();
+                let Some(target) = self.navigation.selected else {
+                    self.message = "Nothing selected".to_owned();
+                    return;
+                };
+
+                match PromptState::open(manager, target) {
+                    Ok(prompt) => {
+                        self.prompt = Some(prompt);
+                        self.message.clear();
+                    }
+
+                    Err(error) => {
+                        self.message = error.message().to_owned();
+                    }
+                }
             }
         }
     }
@@ -367,6 +421,10 @@ impl HckUiState {
     ///
     /// Temporary interaction state takes priority over ordinary messages.
     pub fn message_line(&self) -> String {
+        if let Some(prompt) = &self.prompt {
+            return prompt.display_line();
+        }
+
         let mut line = self
             .binding_sequence
             .iter()
@@ -400,15 +458,16 @@ impl HckUiState {
         self.message.clone()
     }
 
-    fn cancel_interaction(&mut self) {
-        self.binding_groups.clear();
-        self.binding_sequence.clear();
+fn cancel_interaction(&mut self) {
+    self.binding_groups.clear();
+    self.binding_sequence.clear();
 
-        self.universal_argument = None;
-        self.pending_argument = None;
+    self.universal_argument = None;
+    self.pending_argument = None;
+    self.prompt = None;
 
-        self.message.clear();
-    }
+    self.message.clear();
+}
 
     fn start_universal_argument(&mut self, shift: bool) {
         if self.universal_argument.is_none() {
@@ -438,6 +497,49 @@ impl HckUiState {
                 self.pending_argument = None;
                 self.message = "Universal argument overflow".to_owned();
                 false
+            }
+        }
+    }
+
+    pub fn handle_text(&mut self, text: &str) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.insert_text(text);
+        }
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        if self.prompt.is_some() {
+            "PROMPT"
+        } else {
+            "NORMAL"
+        }
+    }
+
+    fn submit_prompt(&mut self, manager: &mut ModuleManager) {
+        let Some(mut prompt) = self.prompt.take() else {
+            return;
+        };
+
+        let value = match prompt.parse_value() {
+            Ok(value) => value,
+            Err(error) => {
+                prompt.set_error(error);
+                self.prompt = Some(prompt);
+                return;
+            }
+        };
+
+        let name = prompt.name();
+
+        match ObjectOperations::set_value(manager, prompt.target(), value) {
+            Ok(()) => {
+                self.message = format!("{name} updated");
+                self.navigation.reconcile(manager);
+            }
+
+            Err(error) => {
+                prompt.set_error(format!("Rejected: {error:?}"));
+                self.prompt = Some(prompt);
             }
         }
     }

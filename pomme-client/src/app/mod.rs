@@ -928,6 +928,14 @@ impl ApplicationHandler for App {
 
                                 let modifiers = self.core.input.key_mods();
 
+                                // Text is inserted only without Alt. This prevents Alt+Space and
+                                // Alt+Q from inserting characters into the prompt.
+                                if !modifiers.alt
+                                    && let Some(text) = event.text.as_deref()
+                                {
+                                    self.core.hck_ui.handle_text(text);
+                                }
+
                                 if self.core.hck_ui.handle_key(
                                     code,
                                     event.repeat,
