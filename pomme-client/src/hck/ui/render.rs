@@ -58,7 +58,7 @@ pub fn build(
 
     ui.navigation.reconcile(manager);
 
-let margin = HORIZONTAL_PADDING;
+let margin = line_text_y(0.0);
 
 let message_y = screen_h - MESSAGE_HEIGHT;
 let status_y = message_y - STATUS_HEIGHT;
@@ -433,6 +433,7 @@ fn push_spans(
     });
 }
 
+const FONT_CELL_HEIGHT: f32 = 8.0;
 fn line_text_y(line_top: f32) -> f32 {
-    (line_top + (LINE_HEIGHT - FONT_RASTER_SIZE) * 0.5).round()
+    (line_top + (LINE_HEIGHT - FONT_CELL_HEIGHT) * 0.5).round()
 }
