@@ -21,6 +21,8 @@ pub struct HckUiState {
     /// Completed argument waiting for the next action.
     pending_argument: Option<u32>,
     prompt: Option<PromptState>,
+    /// Last interaction display preserved after Alt+G cancellation.
+    cancelled_message: Option<String>,
 }
 
 impl Default for HckUiState {
@@ -34,6 +36,7 @@ impl Default for HckUiState {
             universal_argument: None,
             pending_argument: None,
             prompt: None,
+            cancelled_message: None,
         }
     }
 }
@@ -96,7 +99,30 @@ impl HckUiState {
         // -------------------------------------------------------------
 
         if alt && key == keymap::GLOBAL_CANCEL.key && !repeat {
-            self.cancel_interaction();
+            // Second Alt+G: clear the preserved cancellation message.
+            if self.cancelled_message.is_some() {
+                self.cancel_interaction();
+                return false;
+            }
+
+            let has_active_interaction = self.prompt.is_some()
+                || self.binding_target.is_some()
+                || !self.binding_sequence.is_empty()
+                || self.universal_argument.is_some()
+                || self.pending_argument.is_some();
+
+            if has_active_interaction {
+                // Capture exactly what was visible before cancelling.
+                let visible_message = self.message_line();
+
+                self.cancel_interaction();
+
+                self.cancelled_message = Some(visible_message);
+            } else {
+                // Only an ordinary message was visible: flush it immediately.
+                self.cancel_interaction();
+            }
+
             return false;
         }
 
@@ -413,6 +439,7 @@ impl HckUiState {
         self.prompt = None;
 
         self.message.clear();
+        self.cancelled_message = None;
     }
 
     fn start_universal_argument(&mut self, shift: bool) {
@@ -496,6 +523,10 @@ impl HckUiState {
                 self.prompt = Some(prompt);
             }
         }
+    }
+
+    pub(super) fn cancelled_message(&self) -> Option<&str> {
+        self.cancelled_message.as_deref()
     }
 }
 

@@ -317,7 +317,18 @@ pub fn build(
 
     elements.push(rect(0.0, message_y, screen_w, MESSAGE_HEIGHT, MESSAGE_BG));
 
-    if let Some(segments) = ui.prompt_segments() {
+    if let Some(message) = ui.cancelled_message() {
+        let mut spans = Vec::new();
+
+        if !message.is_empty() {
+            spans.push(make_span(message.to_owned(), MUTED));
+            spans.push(make_span("  ", MUTED));
+        }
+
+        spans.push(make_span("Alt+g", PROMPT_MINUS));
+
+        push_spans(elements, margin, line_text_y(message_y), spans);
+    } else if let Some(segments) = ui.prompt_segments() {
         let spans = segments
             .into_iter()
             .map(|segment| {
