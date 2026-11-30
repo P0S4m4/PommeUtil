@@ -48,11 +48,15 @@ pub struct ModuleGroup {
 pub enum ModuleId {
     // RENDER
     FullBright,
+
+    // WORLD
+    FastBreak,
 }
 impl ModuleId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::FullBright => "render.fullbright",
+            Self::FastBreak => "world.fastbreak",
         }
     }
 }
@@ -60,6 +64,10 @@ impl ModuleId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingId {
     RenderFullBrightStrength,
+
+    WorldFastBreakInCreative,
+    WorldFastBreakInCreativeSpeed,
+    WorldFastBreakInSurvival,
 }
 
 #[derive(Clone, Copy)]

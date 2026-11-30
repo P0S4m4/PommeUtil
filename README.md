@@ -16,6 +16,13 @@ Offline mode support
  </ul>
 </details>
 
+<details>
+<summary>World</summary>
+ <ul>
+  <li>FastBreak</li>
+ </ul>
+</details>
+
 ## Contributing
 
 Contributions are welcome.

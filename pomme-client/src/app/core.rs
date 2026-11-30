@@ -4531,6 +4531,36 @@ impl AppCore {
         let hand_stacks = hand_stacks.each_ref().map(Option::as_ref);
         let held_stack = hand_stacks[0];
         let creative = crate::player::is_creative(game.player.game_mode);
+        let creative_destroy_delay = if self
+            .hck
+            .is_enabled(crate::hck::modules::ModuleId::FastBreak)
+        {
+            self.hck
+                .settings(crate::hck::modules::ModuleId::FastBreak)
+                .and_then(|settings| {
+                    let enabled = settings
+                        .get_bool(crate::hck::modules::SettingId::WorldFastBreakInCreative)
+                        .unwrap_or(false);
+
+                    if !enabled {
+                        return None;
+                    }
+
+                    settings
+                        .get_integer(crate::hck::modules::SettingId::WorldFastBreakInCreativeSpeed)
+                })
+                .map(|delay| {
+                    delay.clamp(0, i64::from(crate::player::interaction::DESTROY_COOLDOWN)) as u32
+                })
+                .unwrap_or(crate::player::interaction::DESTROY_COOLDOWN)
+        } else {
+            crate::player::interaction::DESTROY_COOLDOWN
+        };
+
+        let mining_options = crate::player::interaction::MiningOptions {
+            creative_destroy_delay,
+        };
+
         let held_item = held_stack
             .as_ref()
             .map(|data| crate::player::inventory::item_resource_name(data.kind));
@@ -4589,6 +4619,7 @@ impl AppCore {
             game.player.look_dir,
             game.player.on_ground,
             creative,
+            mining_options,
             game.player.food,
             input.selected_slot(),
             hands,

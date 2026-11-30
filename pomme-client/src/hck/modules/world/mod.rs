@@ -1,3 +1,5 @@
 use super::Module;
 
-pub const MODULES: &[Module] = &[];
+mod fastbreak;
+
+pub const MODULES: &[Module] = fastbreak::MODULES;

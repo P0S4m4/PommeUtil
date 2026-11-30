@@ -37,7 +37,7 @@ use crate::world::block::sound::{BlockSounds, block_sounds_for_id};
 use crate::world::block::{BlockStateData, BlockStateTable};
 use crate::world::chunk::ChunkStore;
 
-const DESTROY_COOLDOWN: u32 = 5;
+pub(crate) const DESTROY_COOLDOWN: u32 = 5;
 const MISS_COOLDOWN: u32 = 10;
 const USE_DELAY: u32 = 4;
 const SWING_DURATION: i32 = 6;
@@ -46,6 +46,20 @@ const SWING_DURATION: i32 = 6;
 const CONSUME_EFFECTS_START_FRACTION: f32 = 0.21875;
 const CONSUME_EFFECTS_INTERVAL: i32 = 4;
 const MAX_FOOD_LEVEL: u32 = 20;
+
+#[derive(Debug, Clone, Copy)]
+pub struct MiningOptions {
+    /// Delay after an instant creative block break, in ticks.
+    pub creative_destroy_delay: u32,
+}
+
+impl Default for MiningOptions {
+    fn default() -> Self {
+        Self {
+            creative_destroy_delay: DESTROY_COOLDOWN,
+        }
+    }
+}
 
 /// Handles the predicted-break effects need (vanilla level event 2001 spawns
 /// break particles alongside the sound).
@@ -503,6 +517,7 @@ impl InteractionState {
         look: LookDirection,
         on_ground: bool,
         creative: bool,
+        mining_options: MiningOptions,
         food: u32,
         selected_slot: u8,
         hands: [HandItem; 2],
@@ -570,6 +585,7 @@ impl InteractionState {
                     player_pos,
                     on_ground,
                     creative,
+                    mining_options.creative_destroy_delay,
                     held_stack,
                     attributes,
                     mob_effects,
@@ -609,6 +625,7 @@ impl InteractionState {
                     player_pos,
                     on_ground,
                     creative,
+                    mining_options.creative_destroy_delay,
                     held_stack,
                     attributes,
                     mob_effects,
@@ -723,6 +740,7 @@ impl InteractionState {
         player_pos: DVec3,
         on_ground: bool,
         creative: bool,
+        creative_destroy_delay: u32,
         held_stack: Option<&ItemStackData>,
         attributes: &AttributeMap,
         mob_effects: &ActiveMobEffects,
@@ -775,6 +793,7 @@ impl InteractionState {
             player_pos,
             on_ground,
             creative,
+            creative_destroy_delay,
             held_stack,
             attributes,
             mob_effects,
@@ -797,6 +816,7 @@ impl InteractionState {
         player_pos: DVec3,
         on_ground: bool,
         creative: bool,
+        creative_destroy_delay: u32,
         held_stack: Option<&ItemStackData>,
         attributes: &AttributeMap,
         mob_effects: &ActiveMobEffects,
@@ -831,6 +851,7 @@ impl InteractionState {
             player_pos,
             on_ground,
             creative,
+            creative_destroy_delay,
             held_stack,
             attributes,
             mob_effects,
@@ -1422,6 +1443,7 @@ impl InteractionState {
         player_pos: DVec3,
         on_ground: bool,
         creative: bool,
+        creative_destroy_delay: u32,
         held_stack: Option<&ItemStackData>,
         attributes: &AttributeMap,
         mob_effects: &ActiveMobEffects,
@@ -1454,7 +1476,7 @@ impl InteractionState {
                 hit.face,
                 self.seq,
             );
-            self.destroy_delay = DESTROY_COOLDOWN;
+            self.destroy_delay = creative_destroy_delay;
             return;
         }
 
@@ -1501,7 +1523,7 @@ impl InteractionState {
                 dirty_chunks,
             );
             if creative {
-                self.destroy_delay = DESTROY_COOLDOWN;
+                self.destroy_delay = creative_destroy_delay;
             }
             return;
         }
@@ -1548,6 +1570,7 @@ impl InteractionState {
         player_pos: DVec3,
         on_ground: bool,
         creative: bool,
+        creative_destroy_delay: u32,
         held_stack: Option<&ItemStackData>,
         attributes: &AttributeMap,
         mob_effects: &ActiveMobEffects,
@@ -1571,6 +1594,7 @@ impl InteractionState {
                 player_pos,
                 on_ground,
                 creative,
+                creative_destroy_delay,
                 held_stack,
                 attributes,
                 mob_effects,
@@ -1630,7 +1654,12 @@ impl InteractionState {
                 effects,
                 dirty_chunks,
             );
-            self.destroy_delay = DESTROY_COOLDOWN;
+            self.destroy_delay = if creative {
+                creative_destroy_delay
+            } else {
+                DESTROY_COOLDOWN
+            };
+
             self.is_destroying = false;
             self.destroy_progress = 0.0;
             self.destroy_ticks = 0.0;
