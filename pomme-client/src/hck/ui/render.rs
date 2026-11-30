@@ -1,5 +1,5 @@
 use super::HckUiState;
-use super::keymap::{self, Binding};
+use super::keymap::{self, BindingHint};
 use crate::hck::ModuleManager;
 use crate::hck::objects::{ObjectId, ObjectKind, ObjectResolver, ObjectValue};
 use crate::hck::settings::ChoiceId;

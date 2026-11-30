@@ -1,70 +1,24 @@
 use winit::keyboard::KeyCode;
 
 // =============================================================
-// Binding definitions
+// Global binding hints
 // =============================================================
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum BindingAction {
-    ToggleSelected,
-    EditSelected,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum BindingTarget {
-    Action(BindingAction),
-    Group(&'static BindingGroup),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Binding {
+pub(super) struct BindingHint {
     pub key: KeyCode,
     pub name: &'static str,
-    pub target: BindingTarget,
 }
 
-#[derive(Debug)]
-pub(super) struct BindingGroup {
-    pub name: &'static str,
-    pub bindings: &'static [Binding],
-}
-
-// =============================================================
-// Local leader: Space
-// =============================================================
-
-static LOCAL_BINDINGS: &[Binding] = &[
-    Binding {
-        key: KeyCode::KeyT,
-        name: "Toggle",
-        target: BindingTarget::Action(BindingAction::ToggleSelected),
-    },
-    Binding {
-        key: KeyCode::KeyE,
-        name: "Edit",
-        target: BindingTarget::Action(BindingAction::EditSelected),
+/// Bindings available independently of the selected object.
+///
+/// These are navigation prefixes, not object actions.
+pub(super) const ROOT_BINDING_HINTS: &[BindingHint] = &[
+    BindingHint {
+        key: KeyCode::Space,
+        name: "Object actions",
     },
 ];
-
-pub(super) static LOCAL_GROUP: BindingGroup = BindingGroup {
-    name: "Local",
-    bindings: LOCAL_BINDINGS,
-};
-
-// =============================================================
-// Root binding group
-// =============================================================
-
-pub(super) static NORMAL_BINDINGS: &[Binding] = &[Binding {
-    key: KeyCode::Space,
-    name: "Local",
-    target: BindingTarget::Group(&LOCAL_GROUP),
-}];
-
-pub(super) static ROOT_GROUP: BindingGroup = BindingGroup {
-    name: "Root",
-    bindings: NORMAL_BINDINGS,
-};
 
 // =============================================================
 // Key labels

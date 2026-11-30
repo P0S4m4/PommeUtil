@@ -1,9 +1,10 @@
 use winit::keyboard::KeyCode;
 
-use super::keymap::{self, Binding, BindingAction, BindingGroup, BindingTarget};
+use super::keymap;
 use super::prompt::{PromptConfig, PromptHint, PromptOpenError, PromptSegment, PromptState};
 use crate::hck::ModuleManager;
-use crate::hck::objects::{ObjectId, ObjectKind, ObjectOperations, ObjectResolver};
+use crate::hck::bindings::ObjectAction;
+use crate::hck::objects::{ObjectId, ObjectKind, ObjectOperations, ObjectResolver, ObjectValue};
 use crate::hck::settings::{SettingKind, SettingValue};
 
 /// State of the HCK interface.
@@ -11,8 +12,8 @@ pub struct HckUiState {
     open: bool,
     pub(super) navigation: NavigationState,
     message: String,
-    /// Nested keybinding groups currently being entered.
-    binding_groups: Vec<&'static BindingGroup>,
+    /// The object whose bindings are being entered after SPC.
+    binding_target: Option<ObjectId>,
     /// Actual keys pressed to reach the current binding group.
     binding_sequence: Vec<KeyCode>,
     /// Universal argument currently being constructed.
@@ -28,7 +29,7 @@ impl Default for HckUiState {
             open: false,
             navigation: NavigationState::default(),
             message: String::new(),
-            binding_groups: Vec::new(),
+            binding_target: None,
             binding_sequence: Vec::new(),
             universal_argument: None,
             pending_argument: None,
@@ -213,52 +214,49 @@ impl HckUiState {
         }
 
         // -------------------------------------------------------------
-        // Active nested binding group
+        // Active object binding context
         // -------------------------------------------------------------
 
-        if let Some(group) = self.binding_group() {
+        if let Some(target) = self.binding_target {
+            // Actions must only execute on the initial key press.
             if repeat {
                 return false;
             }
 
-            let binding = group.bindings.iter().find(|binding| binding.key == key);
+            // Clear the prefix before executing the action.
+            self.binding_target = None;
+            self.binding_sequence.clear();
 
-            match binding {
-                Some(binding) => {
-                    if !self.binding_available(binding, manager) {
-                        self.binding_groups.clear();
-                        self.binding_sequence.clear();
-
-                        self.message = "Binding unavailable for this object".to_owned();
-
-                        return false;
-                    }
-
-                    match binding.target {
-                        BindingTarget::Group(child) => {
-                            self.binding_sequence.push(key);
-                            self.binding_groups.push(child);
-
-                            self.message.clear();
-                        }
-
-                        BindingTarget::Action(action) => {
-                            self.binding_groups.clear();
-                            self.binding_sequence.clear();
-
-                            self.execute_binding_action(action, manager);
-                        }
-                    }
+            // Resolve the object again in case its state changed.
+            let view = match ObjectResolver.resolve(manager, target) {
+                Ok(view) => view,
+                Err(_) => {
+                    self.pending_argument = None;
+                    self.message = "Object is no longer available".to_owned();
+                    return false;
                 }
+            };
+
+            // Use the exact same effective bindings exposed to the renderer.
+            let binding = match ObjectResolver
+                .bindings(manager, target)
+                .ok()
+                .and_then(|bindings| bindings.into_iter().find(|binding| binding.key == key))
+            {
+                Some(binding) => binding,
 
                 None => {
-                    self.binding_groups.clear();
-                    self.binding_sequence.clear();
-
                     self.pending_argument = None;
-                    self.message = format!("No binding for {}", keymap::key_label(key),);
+                    self.message = format!(
+                        "No binding for '{}' on {}",
+                        keymap::key_label(key),
+                        view.name,
+                    );
+                    return false;
                 }
-            }
+            };
+
+            self.execute_object_action(target, binding.action, manager);
 
             self.navigation.reconcile(manager);
             return false;
@@ -321,13 +319,15 @@ impl HckUiState {
                 }
             }
 
-            // Space enters the root's local binding group.
+            // SPC enters the selected object's binding context.
             KeyCode::Space if !repeat => {
-                if let Some(binding) = keymap::NORMAL_BINDINGS
-                    .iter()
-                    .find(|binding| binding.key == KeyCode::Space)
-                {
-                    self.activate_binding(binding.key, binding.target, manager);
+                if let Some(target) = self.navigation.selected {
+                    self.binding_target = Some(target);
+                    self.binding_sequence.clear();
+                    self.binding_sequence.push(KeyCode::Space);
+                    self.message.clear();
+                } else {
+                    self.message = "Nothing selected".to_owned();
                 }
             }
 
@@ -339,105 +339,28 @@ impl HckUiState {
         false
     }
 
-    pub(super) fn binding_group(&self) -> Option<&'static BindingGroup> {
-        self.binding_groups.last().copied()
-    }
-
-    /// Returns the bindings relevant to the current selection.
+    /// Returns the bindings relevant to the current interaction.
     ///
-    /// Actions that cannot currently operate on the selected object
-    /// are omitted from the suggestions.
-    pub(super) fn binding_hints(&self, manager: &ModuleManager) -> Vec<&'static Binding> {
-        let bindings = if let Some(group) = self.binding_group() {
-            group.bindings
-        } else if self.universal_argument.is_some() {
-            // Universal argument mode exposes the root binding group.
-            keymap::ROOT_GROUP.bindings
-        } else {
-            return Vec::new();
-        };
-
-        bindings
-            .iter()
-            .filter(|binding| self.binding_available(binding, manager))
-            .collect()
-    }
-
-    fn activate_binding(
-        &mut self,
-        key: KeyCode,
-        target: BindingTarget,
-        manager: &mut ModuleManager,
-    ) {
-        match target {
-            BindingTarget::Group(group) => {
-                self.binding_sequence.push(key);
-                self.binding_groups.push(group);
-                self.message.clear();
-            }
-
-            BindingTarget::Action(action) => {
-                self.binding_groups.clear();
-                self.binding_sequence.clear();
-
-                self.execute_binding_action(action, manager);
-            }
+    /// For an object prefix, these are the object's effective bindings.
+    /// For universal argument entry, these are global navigation bindings.
+    pub(super) fn binding_hints(&self, manager: &ModuleManager) -> Vec<keymap::BindingHint> {
+        if let Some(target) = self.binding_target {
+            return ObjectResolver
+                .bindings(manager, target)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|binding| keymap::BindingHint {
+                    key: binding.key,
+                    name: binding.name,
+                })
+                .collect();
         }
-    }
 
-    fn execute_binding_action(&mut self, action: BindingAction, manager: &mut ModuleManager) {
-        match action {
-            BindingAction::ToggleSelected => {
-                let selected = self.navigation.selected;
-
-                let repetitions = self.pending_argument.take().unwrap_or(1);
-
-                // Toggling the same Boolean/object repeatedly is equivalent
-                // to one toggle for odd counts and no change for even counts.
-                if repetitions % 2 == 1 {
-                    self.navigation.toggle_selected(manager);
-                }
-
-                if let Some(ObjectId::Module(module)) = selected {
-                    let module_name = crate::hck::modules::find(module)
-                        .map(|module| module.name)
-                        .unwrap_or("Module");
-
-                    let status = if repetitions % 2 == 0 {
-                        "unchanged"
-                    } else if manager.is_enabled(module) {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    };
-
-                    self.message = format!("{module_name} {status}");
-                } else {
-                    self.message = if repetitions % 2 == 0 {
-                        "No change (even argument)".to_owned()
-                    } else {
-                        "Value toggled".to_owned()
-                    };
-                }
-            }
-
-            BindingAction::EditSelected => {
-                self.pending_argument = None;
-
-                let Some(target) = self.navigation.selected else {
-                    self.message = "Nothing selected".to_owned();
-                    return;
-                };
-
-                match self.open_prompt(manager, target, PromptConfig::default()) {
-                    Ok(()) => {}
-
-                    Err(error) => {
-                        self.message = error.message().to_owned();
-                    }
-                }
-            }
+        if self.universal_argument.is_some() {
+            return keymap::ROOT_BINDING_HINTS.to_vec();
         }
+
+        Vec::new()
     }
 
     /// Returns the content of the bottom message/input row.
@@ -482,7 +405,7 @@ impl HckUiState {
     }
 
     fn cancel_interaction(&mut self) {
-        self.binding_groups.clear();
+        self.binding_target = None;
         self.binding_sequence.clear();
 
         self.universal_argument = None;
@@ -539,8 +462,8 @@ impl HckUiState {
     }
 
     pub(super) fn prompt_hints(&self) -> Option<Vec<PromptHint>> {
-    self.prompt.as_ref().map(PromptState::hints)
-}
+        self.prompt.as_ref().map(PromptState::hints)
+    }
 
     pub(super) fn prompt_segments(&self) -> Option<Vec<PromptSegment>> {
         self.prompt.as_ref().map(PromptState::display_segments)
@@ -760,32 +683,6 @@ impl HckUiState {
 }
 
 impl HckUiState {
-    fn binding_available(&self, binding: &Binding, manager: &ModuleManager) -> bool {
-        let selected = self
-            .navigation
-            .selected
-            .and_then(|id| ObjectResolver.resolve(manager, id).ok());
-
-        match binding.target {
-            BindingTarget::Group(_) => true,
-
-            BindingTarget::Action(BindingAction::ToggleSelected) => {
-                selected.is_some_and(|view| view.toggleable)
-            }
-
-            BindingTarget::Action(BindingAction::EditSelected) => selected.is_some_and(|view| {
-                view.editable
-                    || (view.toggleable
-                        && matches!(
-                            view.kind,
-                            ObjectKind::Setting {
-                                value_kind: Some(SettingKind::Bool { .. })
-                            }
-                        ))
-            }),
-        }
-    }
-
     pub fn open_prompt(
         &mut self,
         manager: &ModuleManager,
@@ -798,5 +695,91 @@ impl HckUiState {
         self.message.clear();
 
         Ok(())
+    }
+
+    fn execute_object_action(
+        &mut self,
+        target: ObjectId,
+        action: ObjectAction,
+        manager: &mut ModuleManager,
+    ) {
+        let name = ObjectResolver
+            .resolve(manager, target)
+            .map(|view| view.name)
+            .unwrap_or("Object");
+
+        match action {
+            ObjectAction::Toggle => {
+                let repetitions = self.pending_argument.take().unwrap_or(1);
+
+                if repetitions % 2 == 0 {
+                    self.message = "No change (even argument)".to_owned();
+                    return;
+                }
+
+                match ObjectOperations::toggle(manager, target) {
+                    Ok(()) => {
+                        let enabled = ObjectResolver.resolve(manager, target).ok().and_then(
+                            |view| match view.value {
+                                ObjectValue::Bool(value) | ObjectValue::ChoiceSelected(value) => {
+                                    Some(value)
+                                }
+                                _ => None,
+                            },
+                        );
+
+                        self.message = match enabled {
+                            Some(true) => format!("{name} enabled"),
+                            Some(false) => format!("{name} disabled"),
+                            None => format!("{name} toggled"),
+                        };
+                    }
+
+                    Err(error) => {
+                        self.message = format!("{error:?}");
+                    }
+                }
+            }
+
+            ObjectAction::Edit => {
+                self.pending_argument = None;
+
+                match self.open_prompt(manager, target, PromptConfig::default()) {
+                    Ok(()) => {}
+
+                    Err(error) => {
+                        self.message = error.message().to_owned();
+                    }
+                }
+            }
+
+            ObjectAction::Reset => {
+                self.pending_argument = None;
+
+                match ObjectOperations::reset(manager, target) {
+                    Ok(()) => {
+                        self.message = format!("{name} reset");
+                    }
+
+                    Err(error) => {
+                        self.message = format!("{error:?}");
+                    }
+                }
+            }
+
+            ObjectAction::Select => {
+                self.pending_argument = None;
+
+                match ObjectOperations::select(manager, target) {
+                    Ok(()) => {
+                        self.message = format!("{name} selected");
+                    }
+
+                    Err(error) => {
+                        self.message = format!("{error:?}");
+                    }
+                }
+            }
+        }
     }
 }
