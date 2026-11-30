@@ -1,8 +1,8 @@
-
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::modules::SettingId;
+use crate::hck::bindings::ObjectBindingOverride;
 
 /// Identity of a choice within its setting.
 ///
@@ -15,11 +15,24 @@ pub struct ChoiceId(pub u16);
 pub struct Choice {
     pub id: ChoiceId,
     pub name: &'static str,
+    pub binding_overrides: &'static [ObjectBindingOverride],
 }
 
 impl Choice {
     pub const fn new(id: ChoiceId, name: &'static str) -> Self {
-        Self { id, name }
+        Self {
+            id,
+            name,
+            binding_overrides: &[],
+        }
+    }
+
+    pub const fn with_binding_overrides(
+        mut self,
+        overrides: &'static [ObjectBindingOverride],
+    ) -> Self {
+        self.binding_overrides = overrides;
+        self
     }
 }
 
@@ -145,6 +158,8 @@ pub struct SettingSpec {
 
     pub visible_when: Option<SettingPredicate>,
     pub enabled_when: Option<SettingPredicate>,
+
+    pub binding_overrides: &'static [ObjectBindingOverride],
 }
 
 /// Actual runtime setting values.
@@ -186,9 +201,7 @@ pub struct SettingsStore {
 
 impl SettingsStore {
     /// Builds a store and initializes every setting from its schema.
-    pub(crate) fn from_specs(
-        specs: &'static [SettingSpec],
-    ) -> Result<Self, SettingError> {
+    pub(crate) fn from_specs(specs: &'static [SettingSpec]) -> Result<Self, SettingError> {
         let mut store = Self {
             specs,
             values: HashMap::new(),
@@ -260,20 +273,14 @@ impl SettingsStore {
         }
     }
 
-    pub fn get_integer_range(
-        &self,
-        id: SettingId,
-    ) -> Option<ValueRange<i64>> {
+    pub fn get_integer_range(&self, id: SettingId) -> Option<ValueRange<i64>> {
         match self.get(id)? {
             SettingValue::IntegerRange(value) => Some(*value),
             _ => None,
         }
     }
 
-    pub fn get_float_range(
-        &self,
-        id: SettingId,
-    ) -> Option<ValueRange<f32>> {
+    pub fn get_float_range(&self, id: SettingId) -> Option<ValueRange<f32>> {
         match self.get(id)? {
             SettingValue::FloatRange(value) => Some(*value),
             _ => None,
@@ -287,10 +294,7 @@ impl SettingsStore {
         }
     }
 
-    pub fn get_choice_list(
-        &self,
-        id: SettingId,
-    ) -> Option<&[ChoiceId]> {
+    pub fn get_choice_list(&self, id: SettingId) -> Option<&[ChoiceId]> {
         match self.get(id)? {
             SettingValue::ChoiceList(value) => Some(value),
             _ => None,
@@ -305,14 +309,8 @@ impl SettingsStore {
     }
 
     /// Changes a value only after validating it against its schema.
-    pub fn set(
-        &mut self,
-        id: SettingId,
-        value: SettingValue,
-    ) -> Result<(), SettingError> {
-        let spec = self
-            .spec(id)
-            .ok_or(SettingError::UnknownSetting(id))?;
+    pub fn set(&mut self, id: SettingId, value: SettingValue) -> Result<(), SettingError> {
+        let spec = self.spec(id).ok_or(SettingError::UnknownSetting(id))?;
 
         let kind = spec.value.ok_or(SettingError::NotAValue(id))?;
 
@@ -329,58 +327,85 @@ impl SettingsStore {
 
     /// Whether this setting should currently appear in the object tree.
     pub fn is_visible(&self, id: SettingId) -> bool {
-        self.spec(id).is_some_and(|spec| {
-            spec.visible_when.map_or(true, |condition| condition(self))
-        })
+        self.spec(id)
+            .is_some_and(|spec| spec.visible_when.map_or(true, |condition| condition(self)))
     }
 
     /// Whether this setting can currently be modified.
     pub fn is_enabled(&self, id: SettingId) -> bool {
-        self.spec(id).is_some_and(|spec| {
-            spec.enabled_when.map_or(true, |condition| condition(self))
-        })
+        self.spec(id)
+            .is_some_and(|spec| spec.enabled_when.map_or(true, |condition| condition(self)))
     }
+
+    /// Resets one setting to its schema default.
+    ///
+    /// Reset is intentionally allowed even if the setting's
+    /// enabled_when predicate currently returns false.
+    pub fn reset(&mut self, id: SettingId) -> Result<(), SettingError> {
+        let kind = self
+            .spec(id)
+            .ok_or(SettingError::UnknownSetting(id))?
+            .value
+            .ok_or(SettingError::NotAValue(id))?;
+
+        let value = kind.default_value(id)?;
+        self.values.insert(id, value);
+
+        Ok(())
+    }
+
+    /// Resets every value-bearing setting to its schema default.
+    ///
+    /// This is used by the module-level Reset settings action.
+    pub fn reset_all(&mut self) -> Result<(), SettingError> {
+        let mut defaults = Vec::new();
+
+        collect_default_values(self.specs, &mut defaults)?;
+
+        for (id, value) in defaults {
+            self.values.insert(id, value);
+        }
+
+        Ok(())
+    }
+}
+fn collect_default_values(
+    specs: &'static [SettingSpec],
+    result: &mut Vec<(SettingId, SettingValue)>,
+) -> Result<(), SettingError> {
+    for spec in specs {
+        if let Some(kind) = spec.value {
+            let value = kind.default_value(spec.id)?;
+            result.push((spec.id, value));
+        }
+
+        collect_default_values(spec.children, result)?;
+    }
+
+    Ok(())
 }
 
 impl SettingKind {
-    fn default_value(
-        self,
-        id: SettingId,
-    ) -> Result<SettingValue, SettingError> {
+    fn default_value(self, id: SettingId) -> Result<SettingValue, SettingError> {
         let value = match self {
             Self::Bool { default } => SettingValue::Bool(default),
 
-            Self::Integer { default, .. } => {
-                SettingValue::Integer(default)
-            }
+            Self::Integer { default, .. } => SettingValue::Integer(default),
 
-            Self::Float { default, .. } => {
-                SettingValue::Float(default)
-            }
+            Self::Float { default, .. } => SettingValue::Float(default),
 
-            Self::IntegerRange { default, .. } => {
-                SettingValue::IntegerRange(default)
-            }
+            Self::IntegerRange { default, .. } => SettingValue::IntegerRange(default),
 
-            Self::FloatRange { default, .. } => {
-                SettingValue::FloatRange(default)
-            }
+            Self::FloatRange { default, .. } => SettingValue::FloatRange(default),
 
-            Self::Choice { default, .. } => {
-                SettingValue::Choice(default)
-            }
+            Self::Choice { default, .. } => SettingValue::Choice(default),
 
-            Self::ChoiceList { default, .. } => {
-                SettingValue::ChoiceList(default.to_vec())
-            }
+            Self::ChoiceList { default, .. } => SettingValue::ChoiceList(default.to_vec()),
 
-            Self::String { default } => {
-                SettingValue::String(default.to_owned())
-            }
+            Self::String { default } => SettingValue::String(default.to_owned()),
         };
 
-        validate_value(id, self, &value)
-            .map_err(|_| SettingError::InvalidDefault(id))?;
+        validate_value(id, self, &value).map_err(|_| SettingError::InvalidDefault(id))?;
 
         Ok(value)
     }
@@ -394,59 +419,39 @@ fn validate_value(
     let valid = match (kind, value) {
         (SettingKind::Bool { .. }, SettingValue::Bool(_)) => true,
 
-        (
-            SettingKind::Integer { bounds, .. },
-            SettingValue::Integer(value),
-        ) => bounds.map_or(true, |bounds| bounds.contains(*value)),
-
-        (
-            SettingKind::Float { bounds, .. },
-            SettingValue::Float(value),
-        ) => {
-            value.is_finite()
-                && bounds.map_or(true, |bounds| bounds.contains(*value))
+        (SettingKind::Integer { bounds, .. }, SettingValue::Integer(value)) => {
+            bounds.map_or(true, |bounds| bounds.contains(*value))
         }
 
-        (
-            SettingKind::IntegerRange { bounds, .. },
-            SettingValue::IntegerRange(value),
-        ) => {
+        (SettingKind::Float { bounds, .. }, SettingValue::Float(value)) => {
+            value.is_finite() && bounds.map_or(true, |bounds| bounds.contains(*value))
+        }
+
+        (SettingKind::IntegerRange { bounds, .. }, SettingValue::IntegerRange(value)) => {
             if !value.is_valid() {
                 return Err(SettingError::InvalidRange(id));
             }
 
-            bounds.is_valid()
-                && bounds.contains(value.min())
-                && bounds.contains(value.max())
+            bounds.is_valid() && bounds.contains(value.min()) && bounds.contains(value.max())
         }
 
-        (
-            SettingKind::FloatRange { bounds, .. },
-            SettingValue::FloatRange(value),
-        ) => {
+        (SettingKind::FloatRange { bounds, .. }, SettingValue::FloatRange(value)) => {
             if !value.is_valid() {
                 return Err(SettingError::InvalidRange(id));
             }
 
-            bounds.is_valid()
-                && bounds.contains(value.min())
-                && bounds.contains(value.max())
+            bounds.is_valid() && bounds.contains(value.min()) && bounds.contains(value.max())
         }
 
-        (
-            SettingKind::Choice { choices, .. },
-            SettingValue::Choice(value),
-        ) => choices.iter().any(|choice| choice.id == *value),
+        (SettingKind::Choice { choices, .. }, SettingValue::Choice(value)) => {
+            choices.iter().any(|choice| choice.id == *value)
+        }
 
-        (
-            SettingKind::ChoiceList { choices, .. },
-            SettingValue::ChoiceList(values),
-        ) => {
+        (SettingKind::ChoiceList { choices, .. }, SettingValue::ChoiceList(values)) => {
             let mut seen = HashSet::new();
 
             values.iter().all(|value| {
-                choices.iter().any(|choice| choice.id == *value)
-                    && seen.insert(*value)
+                choices.iter().any(|choice| choice.id == *value) && seen.insert(*value)
             })
         }
 
@@ -459,8 +464,7 @@ fn validate_value(
         Ok(())
     } else {
         match kind {
-            SettingKind::Choice { .. }
-            | SettingKind::ChoiceList { .. } => {
+            SettingKind::Choice { .. } | SettingKind::ChoiceList { .. } => {
                 Err(SettingError::InvalidChoice(id))
             }
             _ => Err(SettingError::OutOfBounds(id)),
@@ -468,10 +472,7 @@ fn validate_value(
     }
 }
 
-fn find_spec(
-    specs: &'static [SettingSpec],
-    id: SettingId,
-) -> Option<&'static SettingSpec> {
+fn find_spec(specs: &'static [SettingSpec], id: SettingId) -> Option<&'static SettingSpec> {
     for spec in specs {
         if spec.id == id {
             return Some(spec);
@@ -496,10 +497,7 @@ mod tests {
             Err(RangeError::Reversed),
         );
 
-        assert_eq!(
-            ValueRange::try_new(8_i64, 15_i64).unwrap().min(),
-            8,
-        );
+        assert_eq!(ValueRange::try_new(8_i64, 15_i64).unwrap().min(), 8,);
     }
 
     #[test]

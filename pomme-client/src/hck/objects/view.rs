@@ -1,4 +1,4 @@
-
+use crate::hck::bindings::ObjectBindingOverride;
 use crate::hck::{
     modules::SettingId,
     settings::{ChoiceId, SettingKind, ValueRange},
@@ -51,6 +51,8 @@ pub struct ObjectView<'a> {
     pub editable: bool,
     pub toggleable: bool,
     pub selectable: bool,
+
+    pub binding_overrides: &'static [ObjectBindingOverride],
 }
 
 impl<'a> ObjectView<'a> {
@@ -73,6 +75,7 @@ impl<'a> ObjectView<'a> {
             editable: false,
             toggleable: false,
             selectable: false,
+            binding_overrides: &[],
         }
     }
 }

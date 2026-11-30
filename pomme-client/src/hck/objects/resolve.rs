@@ -1,6 +1,7 @@
 use super::ObjectId;
 use super::view::{ObjectKind, ObjectValue, ObjectView};
 use crate::hck::ModuleManager;
+use crate::hck::bindings::{ObjectBinding, compose_object_bindings};
 use crate::hck::modules::{self, ModuleGroupId, ModuleId, SettingId};
 use crate::hck::settings::{
     Choice, ChoiceId, SettingKind, SettingSpec, SettingValue, SettingsStore,
@@ -257,14 +258,21 @@ impl ObjectResolver {
                 has_children,
             ),
 
-            ObjectId::ModuleGroup(group_id) => ObjectView::empty(
-                id,
-                parent,
-                group_id.as_str(),
-                "",
-                ObjectKind::ModuleGroup,
-                has_children,
-            ),
+            ObjectId::ModuleGroup(group_id) => {
+                let group = find_group(group_id)?;
+
+                let mut view = ObjectView::empty(
+                    id,
+                    parent,
+                    group_id.as_str(),
+                    "",
+                    ObjectKind::ModuleGroup,
+                    has_children,
+                );
+
+                view.binding_overrides = group.binding_overrides;
+                view
+            }
 
             ObjectId::Module(module_id) => {
                 let module =
@@ -281,6 +289,7 @@ impl ObjectResolver {
                     editable: false,
                     toggleable: true,
                     selectable: false,
+                    binding_overrides: module.binding_overrides,
                 }
             }
 
@@ -322,6 +331,7 @@ impl ObjectResolver {
                     editable,
                     toggleable,
                     selectable: false,
+                    binding_overrides: spec.binding_overrides,
                 }
             }
 
@@ -369,6 +379,7 @@ impl ObjectResolver {
                     editable: false,
                     toggleable: settings.is_enabled(setting) && !is_single_choice,
                     selectable: settings.is_enabled(setting) && is_single_choice,
+                    binding_overrides: choice_info.binding_overrides,
                 }
             }
         };
@@ -399,6 +410,25 @@ impl ObjectResolver {
         path.reverse();
 
         Ok(path)
+    }
+
+    /// Resolves the effective HCK bindings for an object.
+    ///
+    /// The returned bindings already include type defaults and
+    /// object-specific overrides.
+    pub fn bindings(
+        &self,
+        manager: &ModuleManager,
+        id: ObjectId,
+    ) -> Result<Vec<ObjectBinding>, ObjectResolveError> {
+        let view = self.resolve(manager, id)?;
+
+        Ok(compose_object_bindings(
+            view.kind,
+            view.editable,
+            view.toggleable,
+            view.binding_overrides,
+        ))
     }
 }
 
@@ -540,6 +570,49 @@ mod tests {
         assert!(view.toggleable);
         assert!(matches!(view.value, ObjectValue::Bool(false)));
     }
+
+    #[test]
+    fn resolves_module_and_setting_default_bindings() {
+        use winit::keyboard::KeyCode;
+
+        use crate::hck::bindings::ObjectAction;
+
+        let manager = ModuleManager::default();
+        let resolver = ObjectResolver;
+
+        let module = ObjectId::Module(ModuleId::FullBright);
+
+        let module_bindings = resolver.bindings(&manager, module).unwrap();
+
+        assert!(module_bindings.iter().any(|binding| {
+            binding.key == KeyCode::KeyT && binding.action == ObjectAction::Toggle
+        }));
+
+        assert!(module_bindings.iter().any(|binding| {
+            binding.key == KeyCode::KeyR && binding.action == ObjectAction::Reset
+        }));
+
+        let strength = ObjectId::Setting {
+            module: ModuleId::FullBright,
+            setting: SettingId::RenderFullBrightStrength,
+        };
+
+        let setting_bindings = resolver.bindings(&manager, strength).unwrap();
+
+        assert!(setting_bindings.iter().any(|binding| {
+            binding.key == KeyCode::KeyE && binding.action == ObjectAction::Edit
+        }));
+
+        assert!(setting_bindings.iter().any(|binding| {
+            binding.key == KeyCode::KeyR && binding.action == ObjectAction::Reset
+        }));
+
+        assert!(
+            !setting_bindings
+                .iter()
+                .any(|binding| { binding.key == KeyCode::KeyT })
+        );
+    }
 }
 
 #[cfg(test)]
@@ -551,9 +624,7 @@ mod root_tests {
         let manager = ModuleManager::default();
         let resolver = ObjectResolver;
 
-        let children = resolver
-            .children(&manager, ObjectId::HckRoot)
-            .unwrap();
+        let children = resolver.children(&manager, ObjectId::HckRoot).unwrap();
 
         assert_eq!(
             children,
@@ -565,15 +636,11 @@ mod root_tests {
         );
 
         assert_eq!(
-            resolver
-                .parent(&manager, ObjectId::ModulesRoot)
-                .unwrap(),
+            resolver.parent(&manager, ObjectId::ModulesRoot).unwrap(),
             Some(ObjectId::HckRoot),
         );
 
-        let accounts = resolver
-            .resolve(&manager, ObjectId::AccountsRoot)
-            .unwrap();
+        let accounts = resolver.resolve(&manager, ObjectId::AccountsRoot).unwrap();
 
         assert_eq!(accounts.name, "Alt Manager");
         assert!(accounts.has_children);

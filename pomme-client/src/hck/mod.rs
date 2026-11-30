@@ -10,6 +10,7 @@ pub mod modules;
 pub mod objects;
 pub(crate) mod settings;
 pub mod ui;
+pub(crate) mod bindings;
 
 use modules::ModuleId;
 use settings::{SettingError, SettingValue, SettingsStore};

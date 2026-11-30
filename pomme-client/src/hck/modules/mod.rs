@@ -1,5 +1,6 @@
 use super::settings::SettingSpec;
 use crate::app::input::InputKey;
+use crate::hck::bindings::ObjectBindingOverride;
 
 // TODO: pub?
 mod combat;
@@ -40,6 +41,7 @@ impl ModuleGroupId {
 pub struct ModuleGroup {
     pub id: ModuleGroupId,
     pub modules: &'static [Module],
+    pub binding_overrides: &'static [ObjectBindingOverride],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,40 +74,51 @@ pub struct Module {
     pub default_bind: Option<InputKey>,
     pub settings: &'static [SettingSpec],
     pub hooks: ModuleHooks,
+
+    // HCK object binding overrides.
+    pub binding_overrides: &'static [ObjectBindingOverride],
 }
 
 pub const GROUPS: &[ModuleGroup] = &[
     ModuleGroup {
         id: ModuleGroupId::Combat,
         modules: combat::MODULES,
+        binding_overrides: &[],
     },
     ModuleGroup {
         id: ModuleGroupId::Exploit,
         modules: exploit::MODULES,
+        binding_overrides: &[],
     },
     ModuleGroup {
         id: ModuleGroupId::Fun,
         modules: fun::MODULES,
+        binding_overrides: &[],
     },
     ModuleGroup {
         id: ModuleGroupId::Misc,
         modules: movement::MODULES,
+        binding_overrides: &[],
     },
     ModuleGroup {
         id: ModuleGroupId::Movement,
         modules: movement::MODULES,
+        binding_overrides: &[],
     },
     ModuleGroup {
         id: ModuleGroupId::Player,
         modules: player::MODULES,
+        binding_overrides: &[],
     },
     ModuleGroup {
         id: ModuleGroupId::Render,
         modules: render::MODULES,
+        binding_overrides: &[],
     },
     ModuleGroup {
         id: ModuleGroupId::World,
         modules: world::MODULES,
+        binding_overrides: &[],
     },
 ];
 

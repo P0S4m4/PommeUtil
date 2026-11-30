@@ -17,6 +17,7 @@ pub const SETTINGS: &[SettingSpec] = &[SettingSpec {
     children: &[],
     visible_when: None,
     enabled_when: None,
+    binding_overrides: &[],
 }];
 
 pub(super) fn on_lightmap(info: &mut LightmapInfo, settings: &SettingsStore) {

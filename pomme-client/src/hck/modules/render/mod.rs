@@ -21,4 +21,5 @@ pub const MODULES: &[Module] = &[Module {
     hooks: ModuleHooks {
         lightmap: Some(fullbright::on_lightmap),
     },
+    binding_overrides: &[],
 }];

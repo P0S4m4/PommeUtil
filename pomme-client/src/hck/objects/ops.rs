@@ -1,9 +1,6 @@
-use crate::hck::{
-    ModuleManager,
-    settings::{SettingError, SettingValue},
-};
-
-use super::{ObjectId, ObjectResolveError, ObjectResolver};
+use super::{ObjectId, ObjectKind, ObjectResolveError, ObjectResolver};
+use crate::hck::ModuleManager;
+use crate::hck::settings::{SettingError, SettingValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectOperationError {
@@ -12,6 +9,7 @@ pub enum ObjectOperationError {
     NotToggleable(ObjectId),
     NotSelectable(ObjectId),
     Setting(SettingError),
+    NotResettable(ObjectId),
 }
 
 pub struct ObjectOperations;
@@ -27,8 +25,7 @@ impl ObjectOperations {
             .map_err(ObjectOperationError::Resolve)?;
 
         // Boolean prompts are toggleable rather than editable.
-        let allowed = view.editable
-            || (view.toggleable && matches!(&value, SettingValue::Bool(_)));
+        let allowed = view.editable || (view.toggleable && matches!(&value, SettingValue::Bool(_)));
 
         if !allowed {
             return Err(ObjectOperationError::NotEditable(id));
@@ -43,10 +40,7 @@ impl ObjectOperations {
             .map_err(ObjectOperationError::Setting)
     }
 
-    pub fn toggle(
-        manager: &mut ModuleManager,
-        id: ObjectId,
-    ) -> Result<(), ObjectOperationError> {
+    pub fn toggle(manager: &mut ModuleManager, id: ObjectId) -> Result<(), ObjectOperationError> {
         let view = ObjectResolver
             .resolve(manager, id)
             .map_err(ObjectOperationError::Resolve)?;
@@ -72,11 +66,7 @@ impl ObjectOperations {
                     .ok_or(ObjectOperationError::NotToggleable(id))?;
 
                 manager
-                    .set_setting(
-                        module,
-                        setting,
-                        SettingValue::Bool(!current),
-                    )
+                    .set_setting(module, setting, SettingValue::Bool(!current))
                     .map_err(ObjectOperationError::Setting)
             }
 
@@ -100,11 +90,7 @@ impl ObjectOperations {
                 }
 
                 manager
-                    .set_setting(
-                        module,
-                        setting,
-                        SettingValue::ChoiceList(values),
-                    )
+                    .set_setting(module, setting, SettingValue::ChoiceList(values))
                     .map_err(ObjectOperationError::Setting)
             }
 
@@ -112,10 +98,7 @@ impl ObjectOperations {
         }
     }
 
-    pub fn select(
-        manager: &mut ModuleManager,
-        id: ObjectId,
-    ) -> Result<(), ObjectOperationError> {
+    pub fn select(manager: &mut ModuleManager, id: ObjectId) -> Result<(), ObjectOperationError> {
         let view = ObjectResolver
             .resolve(manager, id)
             .map_err(ObjectOperationError::Resolve)?;
@@ -136,5 +119,41 @@ impl ObjectOperations {
         manager
             .set_setting(module, setting, SettingValue::Choice(choice))
             .map_err(ObjectOperationError::Setting)
+    }
+
+    /// Resets a module's settings or one individual setting.
+    ///
+    /// Module enabled state is not affected.
+    pub fn reset(manager: &mut ModuleManager, id: ObjectId) -> Result<(), ObjectOperationError> {
+        let view = ObjectResolver
+            .resolve(manager, id)
+            .map_err(ObjectOperationError::Resolve)?;
+
+        match id {
+            ObjectId::Module(module) => manager
+                .settings_mut(module)
+                .ok_or(ObjectOperationError::NotResettable(id))?
+                .reset_all()
+                .map_err(ObjectOperationError::Setting),
+
+            ObjectId::Setting { module, setting } => {
+                if !matches!(
+                    view.kind,
+                    ObjectKind::Setting {
+                        value_kind: Some(_)
+                    }
+                ) {
+                    return Err(ObjectOperationError::NotResettable(id));
+                }
+
+                manager
+                    .settings_mut(module)
+                    .ok_or(ObjectOperationError::NotResettable(id))?
+                    .reset(setting)
+                    .map_err(ObjectOperationError::Setting)
+            }
+
+            _ => Err(ObjectOperationError::NotResettable(id)),
+        }
     }
 }
