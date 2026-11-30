@@ -931,6 +931,7 @@ impl ApplicationHandler for App {
                                     event.repeat,
                                     modifiers.alt,
                                     modifiers.shift,
+                                    modifiers.ctrl,
                                     event.text.as_deref(),
                                     &mut self.core.hck,
                                 ) {

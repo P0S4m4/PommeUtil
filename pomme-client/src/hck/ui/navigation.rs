@@ -1,7 +1,7 @@
 use winit::keyboard::KeyCode;
 
 use super::keymap;
-use super::prompt::{PromptConfig, PromptHint, PromptOpenError, PromptSegment, PromptState};
+use super::prompt::{PromptConfig, PromptHint, PromptOpenError, PromptSegment, PromptState, PromptSuggestion};
 use crate::hck::ModuleManager;
 use crate::hck::bindings::ObjectAction;
 use crate::hck::objects::{ObjectId, ObjectKind, ObjectOperations, ObjectResolver, ObjectValue};
@@ -71,7 +71,7 @@ impl HckUiState {
         shift: bool,
         manager: &mut ModuleManager,
     ) -> bool {
-        self.handle_key_with_text(key, repeat, alt, shift, None, manager)
+        self.handle_key_with_text(key, repeat, alt, shift, false, None, manager)
     }
     pub fn handle_key_with_text(
         &mut self,
@@ -79,6 +79,7 @@ impl HckUiState {
         repeat: bool,
         alt: bool,
         shift: bool,
+        ctrl: bool,
         text: Option<&str>,
         manager: &mut ModuleManager,
     ) -> bool {
@@ -169,9 +170,9 @@ impl HckUiState {
             let prompt = self.prompt.as_mut().unwrap();
 
             // Handle physical shortcuts before inserting ordinary text.
-            let handled = prompt.handle_key(key, repeat, alt, shift);
+            let handled = prompt.handle_key(key, repeat, alt, shift, ctrl);
 
-            if !handled && !alt {
+            if !handled && !alt && !ctrl {
                 if let Some(text) = text {
                     prompt.insert_text(text);
                 }
@@ -529,6 +530,13 @@ impl HckUiState {
 
     pub(super) fn cancelled_message(&self) -> Option<&str> {
         self.cancelled_message.as_deref()
+    }
+
+    pub(super) fn prompt_suggestions(&self) -> Vec<PromptSuggestion> {
+        self.prompt
+            .as_ref()
+            .map(PromptState::suggestions)
+            .unwrap_or_default()
     }
 }
 

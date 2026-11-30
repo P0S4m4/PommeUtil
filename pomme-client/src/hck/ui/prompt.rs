@@ -2,6 +2,15 @@ use std::ops::Range;
 
 use winit::keyboard::KeyCode;
 
+mod config;
+mod string;
+
+pub use config::{
+    NumericBase, NumericPromptOptions, PromptConfig, PromptInputConfig, StringPromptOptions,
+};
+pub(super) use string::PromptSuggestion;
+use string::StringInputState;
+
 use crate::hck::ModuleManager;
 use crate::hck::objects::{ObjectId, ObjectKind, ObjectResolver, ObjectValue};
 use crate::hck::settings::{SettingKind, SettingValue, ValueRange};
@@ -11,6 +20,7 @@ pub enum PromptOpenError {
     UnknownObject,
     NotEditable,
     UnsupportedValue,
+    InvalidConfig,
 }
 
 impl PromptOpenError {
@@ -19,56 +29,26 @@ impl PromptOpenError {
             Self::UnknownObject => "Object no longer exists",
             Self::NotEditable => "Object is not editable",
             Self::UnsupportedValue => "Unsupported prompt value",
+            Self::InvalidConfig => "Invalid prompt config",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NumericBase {
-    Decimal,
-    Hexadecimal,
+enum PromptInputState {
+    Numeric {
+        number_base: NumericBase,
+        settings_open: bool,
+    },
+
+    String(StringInputState),
+
+    Boolean,
 }
 
-impl NumericBase {
-    pub const fn radix(self) -> u32 {
-        match self {
-            Self::Decimal => 10,
-            Self::Hexadecimal => 16,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct PromptConfig {
-    pub numeric_base: NumericBase,
-    pub show_hints: bool,
-}
-
-impl PromptConfig {
-    pub const fn decimal() -> Self {
-        Self {
-            numeric_base: NumericBase::Decimal,
-            show_hints: false,
-        }
-    }
-
-    pub const fn hexadecimal() -> Self {
-        Self {
-            numeric_base: NumericBase::Hexadecimal,
-            show_hints: false,
-        }
-    }
-
-    pub const fn with_hints(mut self, show: bool) -> Self {
-        self.show_hints = show;
-        self
-    }
-}
-
-impl Default for PromptConfig {
-    fn default() -> Self {
-        Self::decimal()
-    }
+enum PromptInputInit {
+    Numeric(NumericPromptOptions),
+    String(StringPromptOptions),
+    Boolean,
 }
 
 // =============================================================
@@ -89,6 +69,8 @@ pub(super) enum PromptSegmentKind {
     Point,
     Cursor,
     Error,
+
+    SelectionCounter,
 }
 
 #[derive(Debug, Clone)]
@@ -115,16 +97,14 @@ pub struct PromptState {
     target: ObjectId,
     name: &'static str,
     kind: SettingKind,
-    metadata: String,
 
     input: String,
     cursor: usize,
 
+    input_state: PromptInputState,
+
     error: Option<String>,
     show_hints: bool,
-
-    numeric_base: NumericBase,
-    settings_open: bool,
 }
 
 impl PromptState {
@@ -152,26 +132,65 @@ impl PromptState {
             return Err(PromptOpenError::NotEditable);
         }
 
+        let show_hints = config.show_hints;
+
+        let numeric_kind = matches!(
+            kind,
+            SettingKind::Integer { .. }
+                | SettingKind::Float { .. }
+                | SettingKind::IntegerRange { .. }
+                | SettingKind::FloatRange { .. }
+        );
+
+        let input_init = match config.input {
+            PromptInputConfig::Auto if numeric_kind => {
+                PromptInputInit::Numeric(NumericPromptOptions::default())
+            }
+
+            PromptInputConfig::Auto if matches!(kind, SettingKind::String { .. }) => {
+                PromptInputInit::String(StringPromptOptions::default())
+            }
+
+            PromptInputConfig::Auto if matches!(kind, SettingKind::Bool { .. }) => {
+                PromptInputInit::Boolean
+            }
+
+            PromptInputConfig::Numeric(options) if numeric_kind => {
+                PromptInputInit::Numeric(options)
+            }
+
+            PromptInputConfig::String(options) if matches!(kind, SettingKind::String { .. }) => {
+                PromptInputInit::String(options)
+            }
+
+            _ => return Err(PromptOpenError::InvalidConfig),
+        };
+
+        let numeric_base = match &input_init {
+            PromptInputInit::Numeric(options) => options.number_base,
+            _ => NumericBase::Decimal,
+        };
+
         let input = match view.value {
             ObjectValue::Bool(value) => value.to_string(),
 
-            ObjectValue::Integer(value) => format_integer_base(value, config.numeric_base),
+            ObjectValue::Integer(value) => format_integer_base(value, numeric_base),
 
-            ObjectValue::Float(value) => format_float_base(value, config.numeric_base),
+            ObjectValue::Float(value) => format_float_base(value, numeric_base),
 
             ObjectValue::IntegerRange(value) => {
                 format!(
                     "{}..{}",
-                    format_integer_base(value.min(), config.numeric_base),
-                    format_integer_base(value.max(), config.numeric_base),
+                    format_integer_base(value.min(), numeric_base),
+                    format_integer_base(value.max(), numeric_base),
                 )
             }
 
             ObjectValue::FloatRange(value) => {
                 format!(
                     "{}..{}",
-                    format_float_base(value.min(), config.numeric_base),
-                    format_float_base(value.max(), config.numeric_base),
+                    format_float_base(value.min(), numeric_base),
+                    format_float_base(value.max(), numeric_base),
                 )
             }
 
@@ -180,20 +199,34 @@ impl PromptState {
             _ => return Err(PromptOpenError::UnsupportedValue),
         };
 
-        let metadata = describe_kind(kind);
+        let input_state = match input_init {
+            PromptInputInit::Numeric(options) => PromptInputState::Numeric {
+                number_base: options.number_base,
+                settings_open: false,
+            },
+
+            PromptInputInit::String(options) => {
+                if !options.accept_not_matched && options.match_list.is_empty() {
+                    return Err(PromptOpenError::InvalidConfig);
+                }
+
+                PromptInputState::String(StringInputState::new(options, &input))
+            }
+
+            PromptInputInit::Boolean => PromptInputState::Boolean,
+        };
+
         let cursor = input.len();
 
         Ok(Self {
             target,
             name: view.name,
             kind,
-            metadata,
             input,
             cursor,
+            input_state,
             error: None,
-            show_hints: config.show_hints,
-            numeric_base: config.numeric_base,
-            settings_open: false,
+            show_hints,
         })
     }
 
@@ -216,7 +249,41 @@ impl PromptState {
 
         let mut hints = Vec::new();
 
-        if self.settings_open {
+        if let PromptInputState::String(input) = &self.input_state {
+            if input.has_candidates() {
+                hints.push(PromptHint {
+                    key: "Ctrl+I",
+                    name: "Previous",
+                });
+
+                hints.push(PromptHint {
+                    key: "Ctrl+K",
+                    name: "Next",
+                });
+
+                if input.is_input_selected() {
+                    // Input is already selected; there is no reason to
+                    // advertise selecting it again.
+                }
+
+                hints.push(PromptHint {
+                    key: "Ctrl+J",
+                    name: "Select input",
+                });
+
+                hints.push(PromptHint {
+                    key: "Ctrl+L",
+                    name: "First match",
+                });
+
+                hints.push(PromptHint {
+                    key: "TAB",
+                    name: "Complete",
+                });
+            }
+        }
+
+        if self.settings_open() {
             if self.is_numeric() {
                 hints.push(PromptHint {
                     key: "D",
@@ -253,7 +320,7 @@ impl PromptState {
                 name: "0-9",
             });
 
-            if self.numeric_base == NumericBase::Hexadecimal {
+            if self.numeric_base() == NumericBase::Hexadecimal {
                 hints.push(PromptHint {
                     key: "wer",
                     name: "a-c",
@@ -336,8 +403,7 @@ impl PromptState {
     // ---------------------------------------------------------
 
     pub fn insert_text(&mut self, text: &str) {
-        if self.is_numeric() || matches!(self.kind, SettingKind::Bool { .. }) || self.settings_open
-        {
+        if !matches!(&self.input_state, PromptInputState::String(_)) {
             return;
         }
 
@@ -352,6 +418,25 @@ impl PromptState {
 
         self.input.insert_str(self.cursor, &text);
         self.cursor += text.len();
+
+        self.refresh_string_matches();
+        self.error = None;
+    }
+
+    fn autocomplete_selected(&mut self) {
+        let completion = match &self.input_state {
+            PromptInputState::String(input) => input.selected_candidate_text().map(str::to_owned),
+            _ => None,
+        };
+
+        let Some(completion) = completion else {
+            return;
+        };
+
+        self.input = completion;
+        self.cursor = self.input.len();
+
+        self.refresh_string_matches();
         self.error = None;
     }
 
@@ -544,20 +629,35 @@ impl PromptState {
     /// Handles prompt-local physical key bindings.
     ///
     /// Returns true when the key must not be inserted as text.
-    pub fn handle_key(&mut self, key: KeyCode, repeat: bool, alt: bool, shift: bool) -> bool {
+    pub fn handle_key(
+        &mut self,
+        key: KeyCode,
+        repeat: bool,
+        alt: bool,
+        shift: bool,
+        ctrl: bool,
+    ) -> bool {
         if alt {
             return false;
         }
 
+        if ctrl {
+            if let PromptInputState::String(input) = &mut self.input_state {
+                return input.handle_control_key(key);
+            }
+
+            return false;
+        }
+
         // The settings subgroup consumes its own keys.
-        if self.settings_open {
+        if self.settings_open() {
             if repeat {
                 return true;
             }
 
             match key {
                 KeyCode::Escape => {
-                    self.settings_open = false;
+                    // TODO; self.settings_open = false;
                 }
 
                 KeyCode::KeyD => {
@@ -574,9 +674,19 @@ impl PromptState {
             return true;
         }
 
+        // Tab completes the selected string candidate.
+        // When the input itself is selected, Tab is consumed but does nothing.
+        if key == KeyCode::Tab && matches!(&self.input_state, PromptInputState::String(_)) {
+            if !repeat {
+                self.autocomplete_selected();
+            }
+
+            return true;
+        }
+
         // Numeric home-row input.
         if self.is_numeric()
-            && let Some(character) = Self::numeric_input_character(key, self.numeric_base)
+            && let Some(character) = Self::numeric_input_character(key, self.numeric_base())
         {
             self.insert_numeric_character(character);
             return true;
@@ -656,6 +766,17 @@ impl PromptState {
     // ---------------------------------------------------------
 
     pub fn parse_value(&self) -> Result<SettingValue, &'static str> {
+        // String selection has its own commit semantics.
+        if let PromptInputState::String(input) = &self.input_state {
+            // An empty original input retains the schema-default behavior.
+            // An explicitly selected candidate can still be committed.
+            if self.input.trim().is_empty() && input.is_input_selected() {
+                return Ok(self.default_value());
+            }
+
+            return input.commit(&self.input).map(SettingValue::String);
+        }
+
         if self.input.trim().is_empty() {
             return Ok(self.default_value());
         }
@@ -672,26 +793,30 @@ impl PromptState {
             }
 
             SettingKind::Integer { .. } => {
-                let value = parse_integer_base(&self.input, self.numeric_base)?;
+                let value = parse_integer_base(&self.input, self.numeric_base())?;
+
                 Ok(SettingValue::Integer(value))
             }
 
             SettingKind::Float { .. } => {
-                let value = parse_float_base(&self.input, self.numeric_base)?;
+                let value = parse_float_base(&self.input, self.numeric_base())?;
+
                 Ok(SettingValue::Float(value))
             }
 
             SettingKind::IntegerRange { .. } => {
-                let value = parse_integer_range(&self.input, self.numeric_base)?;
+                let value = parse_integer_range(&self.input, self.numeric_base())?;
+
                 Ok(SettingValue::IntegerRange(value))
             }
 
             SettingKind::FloatRange { .. } => {
-                let value = parse_float_range(&self.input, self.numeric_base)?;
+                let value = parse_float_range(&self.input, self.numeric_base())?;
+
                 Ok(SettingValue::FloatRange(value))
             }
 
-            SettingKind::String { .. } => Ok(SettingValue::String(self.input.clone())),
+            SettingKind::String { .. } => Err("String prompt state is missing"),
 
             _ => Err("This setting does not use a text prompt"),
         }
@@ -710,6 +835,16 @@ impl PromptState {
 
     pub(super) fn display_segments(&self) -> Vec<PromptSegment> {
         let mut segments = Vec::new();
+
+        if let PromptInputState::String(input) = &self.input_state {
+            if input.should_show_counter() {
+                push_prompt_segment(
+                    &mut segments,
+                    format!("{}  ", input.selection_counter()),
+                    PromptSegmentKind::SelectionCounter,
+                );
+            }
+        }
 
         push_prompt_segment(&mut segments, self.name, PromptSegmentKind::Name);
 
@@ -733,7 +868,7 @@ impl PromptState {
                     '-' => PromptSegmentKind::Minus,
                     '.' => PromptSegmentKind::Point,
                     '0'..='9' => PromptSegmentKind::Digit,
-                    'a'..='f' if self.numeric_base == NumericBase::Hexadecimal => {
+                    'a'..='f' if self.numeric_base() == NumericBase::Hexadecimal => {
                         PromptSegmentKind::Digit
                     }
                     _ => PromptSegmentKind::Input,
@@ -760,35 +895,23 @@ impl PromptState {
         segments
     }
 
-    pub fn toggle_settings(&mut self) {
-        if self.is_numeric() {
-            self.settings_open = !self.settings_open;
-        }
-    }
-
-    pub fn settings_open(&self) -> bool {
-        self.settings_open
-    }
-
-    fn is_numeric(&self) -> bool {
-        self.is_integer() || self.is_float()
-    }
-
     fn set_numeric_base(&mut self, new_base: NumericBase) {
-        if !self.is_numeric() || self.numeric_base == new_base {
+        let old_base = self.numeric_base();
+
+        if !self.is_numeric() || old_base == new_base {
             return;
         }
 
         let converted = match self.kind {
-            SettingKind::Integer { .. } => parse_integer_base(&self.input, self.numeric_base)
+            SettingKind::Integer { .. } => parse_integer_base(&self.input, old_base)
                 .ok()
                 .map(|value| format_integer_base(value, new_base)),
 
-            SettingKind::Float { .. } => parse_float_base(&self.input, self.numeric_base)
+            SettingKind::Float { .. } => parse_float_base(&self.input, old_base)
                 .ok()
                 .map(|value| format_float_base(value, new_base)),
 
-            SettingKind::IntegerRange { .. } => parse_integer_range(&self.input, self.numeric_base)
+            SettingKind::IntegerRange { .. } => parse_integer_range(&self.input, old_base)
                 .ok()
                 .map(|value| {
                     format!(
@@ -798,15 +921,15 @@ impl PromptState {
                     )
                 }),
 
-            SettingKind::FloatRange { .. } => parse_float_range(&self.input, self.numeric_base)
-                .ok()
-                .map(|value| {
+            SettingKind::FloatRange { .. } => {
+                parse_float_range(&self.input, old_base).ok().map(|value| {
                     format!(
                         "{}..{}",
                         format_float_base(value.min(), new_base),
                         format_float_base(value.max(), new_base),
                     )
-                }),
+                })
+            }
 
             _ => None,
         };
@@ -816,7 +939,10 @@ impl PromptState {
             self.cursor = self.input.len();
         }
 
-        self.numeric_base = new_base;
+        if let PromptInputState::Numeric { number_base, .. } = &mut self.input_state {
+            *number_base = new_base;
+        }
+
         self.error = None;
     }
 
@@ -880,17 +1006,23 @@ impl PromptState {
                 if let Some(bounds) = bounds {
                     push_metadata_number(
                         segments,
-                        format_integer_base(bounds.max(), self.numeric_base),
+                        format_integer_base(bounds.max(), self.numeric_base()),
                     );
-                    push_metadata_separator(segments, ">");
-                    push_metadata_number(segments, format_integer_base(default, self.numeric_base));
                     push_metadata_separator(segments, ">");
                     push_metadata_number(
                         segments,
-                        format_integer_base(bounds.min(), self.numeric_base),
+                        format_integer_base(default, self.numeric_base()),
+                    );
+                    push_metadata_separator(segments, ">");
+                    push_metadata_number(
+                        segments,
+                        format_integer_base(bounds.min(), self.numeric_base()),
                     );
                 } else {
-                    push_metadata_number(segments, format_integer_base(default, self.numeric_base));
+                    push_metadata_number(
+                        segments,
+                        format_integer_base(default, self.numeric_base()),
+                    );
                 }
             }
 
@@ -898,56 +1030,62 @@ impl PromptState {
                 if let Some(bounds) = bounds {
                     push_metadata_number(
                         segments,
-                        format_float_base(bounds.max(), self.numeric_base),
+                        format_float_base(bounds.max(), self.numeric_base()),
                     );
                     push_metadata_separator(segments, ">");
-                    push_metadata_number(segments, format_float_base(default, self.numeric_base));
+                    push_metadata_number(segments, format_float_base(default, self.numeric_base()));
                     push_metadata_separator(segments, ">");
                     push_metadata_number(
                         segments,
-                        format_float_base(bounds.min(), self.numeric_base),
+                        format_float_base(bounds.min(), self.numeric_base()),
                     );
                 } else {
-                    push_metadata_number(segments, format_float_base(default, self.numeric_base));
+                    push_metadata_number(segments, format_float_base(default, self.numeric_base()));
                 }
             }
 
             SettingKind::IntegerRange { default, bounds } => {
                 push_metadata_number(
                     segments,
-                    format_integer_base(bounds.max(), self.numeric_base),
+                    format_integer_base(bounds.max(), self.numeric_base()),
                 );
                 push_metadata_separator(segments, ">");
                 push_metadata_number(
                     segments,
-                    format_integer_base(default.min(), self.numeric_base),
+                    format_integer_base(default.min(), self.numeric_base()),
                 );
                 push_metadata_text(segments, "..");
                 push_metadata_number(
                     segments,
-                    format_integer_base(default.max(), self.numeric_base),
+                    format_integer_base(default.max(), self.numeric_base()),
                 );
                 push_metadata_separator(segments, ">");
                 push_metadata_number(
                     segments,
-                    format_integer_base(bounds.min(), self.numeric_base),
+                    format_integer_base(bounds.min(), self.numeric_base()),
                 );
             }
 
             SettingKind::FloatRange { default, bounds } => {
-                push_metadata_number(segments, format_float_base(bounds.max(), self.numeric_base));
+                push_metadata_number(
+                    segments,
+                    format_float_base(bounds.max(), self.numeric_base()),
+                );
                 push_metadata_separator(segments, ">");
                 push_metadata_number(
                     segments,
-                    format_float_base(default.min(), self.numeric_base),
+                    format_float_base(default.min(), self.numeric_base()),
                 );
                 push_metadata_text(segments, "..");
                 push_metadata_number(
                     segments,
-                    format_float_base(default.max(), self.numeric_base),
+                    format_float_base(default.max(), self.numeric_base()),
                 );
                 push_metadata_separator(segments, ">");
-                push_metadata_number(segments, format_float_base(bounds.min(), self.numeric_base));
+                push_metadata_number(
+                    segments,
+                    format_float_base(bounds.min(), self.numeric_base()),
+                );
             }
 
             SettingKind::Bool { default } => {
@@ -970,6 +1108,46 @@ impl PromptState {
             SettingKind::ChoiceList { default, .. } => {
                 push_metadata_text(segments, format!("{} selected", default.len()));
             }
+        }
+    }
+
+    fn numeric_base(&self) -> NumericBase {
+        match &self.input_state {
+            PromptInputState::Numeric { number_base, .. } => *number_base,
+            _ => NumericBase::Decimal,
+        }
+    }
+
+    fn is_numeric(&self) -> bool {
+        matches!(&self.input_state, PromptInputState::Numeric { .. })
+    }
+
+    pub fn toggle_settings(&mut self) {
+        if let PromptInputState::Numeric { settings_open, .. } = &mut self.input_state {
+            *settings_open = !*settings_open;
+        }
+    }
+
+    pub fn settings_open(&self) -> bool {
+        matches!(
+            &self.input_state,
+            PromptInputState::Numeric {
+                settings_open: true,
+                ..
+            }
+        )
+    }
+
+    fn refresh_string_matches(&mut self) {
+        if let PromptInputState::String(input) = &mut self.input_state {
+            input.on_edit(&self.input);
+        }
+    }
+
+    pub(super) fn suggestions(&self) -> Vec<PromptSuggestion> {
+        match &self.input_state {
+            PromptInputState::String(input) => input.suggestions(),
+            _ => Vec::new(),
         }
     }
 }
@@ -1220,35 +1398,14 @@ fn push_prompt_segment(
     });
 }
 
-fn push_metadata_number(
-    segments: &mut Vec<PromptSegment>,
-    value: impl Into<String>,
-) {
-    push_prompt_segment(
-        segments,
-        value,
-        PromptSegmentKind::MetadataNumber,
-    );
+fn push_metadata_number(segments: &mut Vec<PromptSegment>, value: impl Into<String>) {
+    push_prompt_segment(segments, value, PromptSegmentKind::MetadataNumber);
 }
 
-fn push_metadata_text(
-    segments: &mut Vec<PromptSegment>,
-    value: impl Into<String>,
-) {
-    push_prompt_segment(
-        segments,
-        value,
-        PromptSegmentKind::MetadataText,
-    );
+fn push_metadata_text(segments: &mut Vec<PromptSegment>, value: impl Into<String>) {
+    push_prompt_segment(segments, value, PromptSegmentKind::MetadataText);
 }
 
-fn push_metadata_separator(
-    segments: &mut Vec<PromptSegment>,
-    value: &str,
-) {
-    push_prompt_segment(
-        segments,
-        value,
-        PromptSegmentKind::MetadataSeparator,
-    );
+fn push_metadata_separator(segments: &mut Vec<PromptSegment>, value: &str) {
+    push_prompt_segment(segments, value, PromptSegmentKind::MetadataSeparator);
 }

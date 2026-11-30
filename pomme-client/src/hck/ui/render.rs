@@ -44,6 +44,8 @@ const PROMPT_CURSOR: [f32; 4] = ACCENT;
 const PROMPT_ERROR: [f32; 4] = [1.0, 0.38, 0.40, 1.0];
 const METADATA_SEPARATOR: [f32; 4] = [0.40, 0.83, 0.94, 1.0];
 
+const PROMPT_COUNTER: [f32; 4] = MUTED;
+
 #[derive(Clone, Copy)]
 struct HintDisplay {
     key: &'static str,
@@ -71,7 +73,32 @@ pub fn build(
 
     let margin = 8.0;
 
-    let message_y = screen_h - MESSAGE_HEIGHT;
+    let prompt_segments = ui.prompt_segments();
+    let prompt_suggestions = ui.prompt_suggestions();
+
+    let prompt_active = prompt_segments.is_some();
+
+    // Limit the combined prompt and candidate area to one third of the screen.
+    let max_prompt_height = (screen_h / 3.0).max(MESSAGE_HEIGHT);
+
+    let max_candidate_rows = if prompt_active {
+        ((max_prompt_height - MESSAGE_HEIGHT - UI_GAP) / LINE_HEIGHT)
+            .floor()
+            .max(0.0) as usize
+    } else {
+        0
+    };
+
+    let visible_candidate_rows = prompt_suggestions.len().min(max_candidate_rows);
+
+    let candidate_area_height = if visible_candidate_rows == 0 {
+        0.0
+    } else {
+        UI_GAP + visible_candidate_rows as f32 * LINE_HEIGHT
+    };
+
+    let prompt_panel_height = MESSAGE_HEIGHT + candidate_area_height;
+    let message_y = screen_h - prompt_panel_height;
 
     // Resolve and wrap all available bindings.
     let hint_items: Vec<HintDisplay> = if let Some(prompt_hints) = ui.prompt_hints() {
@@ -315,7 +342,13 @@ pub fn build(
     // Message bar / minibuffer position
     // -------------------------------------------------------------
 
-    elements.push(rect(0.0, message_y, screen_w, MESSAGE_HEIGHT, MESSAGE_BG));
+    elements.push(rect(
+        0.0,
+        message_y,
+        screen_w,
+        prompt_panel_height,
+        MESSAGE_BG,
+    ));
 
     if let Some(message) = ui.cancelled_message() {
         let mut spans = Vec::new();
@@ -328,7 +361,7 @@ pub fn build(
         spans.push(make_span("Alt+g", PROMPT_MINUS));
 
         push_spans(elements, margin, line_text_y(message_y), spans);
-    } else if let Some(segments) = ui.prompt_segments() {
+    } else if let Some(segments) = prompt_segments {
         let spans = segments
             .into_iter()
             .map(|segment| {
@@ -346,6 +379,8 @@ pub fn build(
                     super::prompt::PromptSegmentKind::Point => PROMPT_POINT,
                     super::prompt::PromptSegmentKind::Cursor => PROMPT_CURSOR,
                     super::prompt::PromptSegmentKind::Error => PROMPT_ERROR,
+
+                    super::prompt::PromptSegmentKind::SelectionCounter => PROMPT_COUNTER,
                 };
 
                 make_span(segment.text, color)
@@ -353,6 +388,58 @@ pub fn build(
             .collect();
 
         push_spans(elements, margin, line_text_y(message_y), spans);
+
+        if visible_candidate_rows > 0 {
+            let selected_position = prompt_suggestions
+                .iter()
+                .position(|candidate| candidate.selected);
+
+            // Keep the selected candidate visible at the bottom of the viewport
+            // when the list is longer than the available area.
+            let first_candidate = selected_position
+                .map(|position| {
+                    position
+                        .saturating_add(1)
+                        .saturating_sub(visible_candidate_rows)
+                })
+                .unwrap_or(0);
+
+            let candidate_y = message_y + MESSAGE_HEIGHT + UI_GAP;
+            let candidate_height = visible_candidate_rows as f32 * LINE_HEIGHT;
+
+            elements.push(MenuElement::ScissorPush {
+                x: 0.0,
+                y: candidate_y,
+                w: screen_w,
+                h: candidate_height,
+            });
+
+            for (row, candidate) in prompt_suggestions
+                .iter()
+                .skip(first_candidate)
+                .take(visible_candidate_rows)
+                .enumerate()
+            {
+                let row_y = candidate_y + row as f32 * LINE_HEIGHT;
+
+                if candidate.selected {
+                    elements.push(rect(0.0, row_y, screen_w, LINE_HEIGHT, SELECTION_BG));
+
+                    elements.push(rect(0.0, row_y, ACCENT_WIDTH, LINE_HEIGHT, ACCENT));
+                }
+
+                push_text(
+                    elements,
+                    margin + 8.0,
+                    line_text_y(row_y),
+                    candidate.text.clone(),
+                    FONT_SCALE,
+                    if candidate.selected { TEXT } else { MUTED },
+                );
+            }
+
+            elements.push(MenuElement::ScissorPop);
+        }
     } else {
         let message = ui.message_line();
 
