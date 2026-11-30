@@ -13,6 +13,7 @@ Offline mode support
 <summary>Render</summary>
  <ul>
   <li>FullBright</li>
+  <li>Zoom</li>
  </ul>
 </details>
 

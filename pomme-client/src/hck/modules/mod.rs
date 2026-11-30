@@ -2,15 +2,38 @@ use super::settings::SettingSpec;
 use crate::app::input::InputKey;
 use crate::hck::bindings::ObjectBindingOverride;
 
-// TODO: pub?
-mod combat;
-mod exploit;
-mod fun;
-mod misc;
-mod movement;
-mod player;
-mod render;
-mod world;
+pub(crate) mod combat;
+pub(crate) mod exploit;
+pub(crate) mod fun;
+pub(crate) mod misc;
+pub(crate) mod movement;
+pub(crate) mod player;
+pub(crate) mod render;
+pub(crate) mod world;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleBind {
+    pub key: InputKey,
+    pub is_toggle: bool,
+}
+
+impl ModuleBind {
+    /// Activate/deactivate on each initial key press.
+    pub const fn toggle(key: InputKey) -> Self {
+        Self {
+            key,
+            is_toggle: true,
+        }
+    }
+
+    /// Enable while the key is held, disable on release.
+    pub const fn hold(key: InputKey) -> Self {
+        Self {
+            key,
+            is_toggle: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModuleGroupId {
@@ -48,6 +71,7 @@ pub struct ModuleGroup {
 pub enum ModuleId {
     // RENDER
     FullBright,
+    Zoom,
 
     // WORLD
     FastBreak,
@@ -56,6 +80,7 @@ impl ModuleId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::FullBright => "render.fullbright",
+            Self::Zoom => "render.zoom",
             Self::FastBreak => "world.fastbreak",
         }
     }
@@ -79,7 +104,7 @@ pub struct Module {
     pub id: ModuleId,
     pub name: &'static str,
     pub desc: &'static str,
-    pub default_bind: Option<InputKey>,
+    pub default_bind: Option<ModuleBind>,
     pub settings: &'static [SettingSpec],
     pub hooks: ModuleHooks,
 

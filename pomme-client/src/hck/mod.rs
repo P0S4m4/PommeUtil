@@ -6,11 +6,11 @@ use winit::keyboard::KeyCode;
 use crate::app::input::InputKey;
 use crate::renderer::pipelines::lightmap::LightmapInfo;
 
+pub(crate) mod bindings;
 pub mod modules;
 pub mod objects;
 pub(crate) mod settings;
 pub mod ui;
-pub(crate) mod bindings;
 
 use modules::ModuleId;
 use settings::{SettingError, SettingValue, SettingsStore};
@@ -18,7 +18,7 @@ use settings::{SettingError, SettingValue, SettingsStore};
 /// Mutable state of one registered module.
 pub struct ModuleState {
     enabled: bool,
-    bind: Option<InputKey>,
+    bind: Option<modules::ModuleBind>,
     settings: SettingsStore,
 }
 
@@ -27,7 +27,7 @@ impl ModuleState {
         self.enabled
     }
 
-    pub fn bind(&self) -> Option<&InputKey> {
+    pub fn bind(&self) -> Option<&modules::ModuleBind> {
         self.bind.as_ref()
     }
 
@@ -51,6 +51,9 @@ pub enum ModuleInitError {
 /// Owns all runtime module states.
 pub struct ModuleManager {
     states: HashMap<ModuleId, ModuleState>,
+
+    /// Modules activated by hold-style keyboard bindings.
+    held_modules: HashMap<KeyCode, ModuleId>,
 }
 
 impl ModuleManager {
@@ -76,7 +79,10 @@ impl ModuleManager {
             );
         }
 
-        Ok(Self { states })
+        Ok(Self {
+            states,
+            held_modules: HashMap::new(),
+        })
     }
 
     pub fn state(&self, id: ModuleId) -> Option<&ModuleState> {
@@ -110,7 +116,7 @@ impl ModuleManager {
     }
 
     /// Changes the runtime key binding.
-    pub fn set_bind(&mut self, id: ModuleId, bind: Option<InputKey>) -> bool {
+    pub fn set_bind(&mut self, id: ModuleId, bind: Option<modules::ModuleBind>) -> bool {
         let Some(state) = self.states.get_mut(&id) else {
             return false;
         };
@@ -165,27 +171,50 @@ impl ModuleManager {
     pub fn handle_keyboard_event(
         &mut self,
         key: KeyCode,
-        state: ElementState,
+        event_state: ElementState,
         repeat: bool,
     ) -> bool {
-        // Resolve the binding before mutating the manager.
-        let module_id = modules::iter().find_map(|module| {
-            let module_state = self.states.get(&module.id)?;
+        // Always handle tracked releases before looking at current bindings.
+        if !event_state.is_pressed() {
+            if let Some(module_id) = self.held_modules.remove(&key) {
+                self.set_enabled(module_id, false);
+                return true;
+            }
 
-            let matches = module_state.bind.as_ref() == Some(&InputKey::Keyboard(key));
+            return false;
+        }
 
-            matches.then_some(module.id)
-        });
+        let Some((module_id, bind)) = modules::iter().find_map(|module| {
+            let state = self.states.get(&module.id)?;
+            let bind = state.bind.as_ref()?;
 
-        let Some(module_id) = module_id else {
+            (bind.key == InputKey::Keyboard(key)).then_some((module.id, *bind))
+        }) else {
             return false;
         };
 
-        if state.is_pressed() && !repeat {
+        // Consume repeated presses, but don't retrigger the action.
+        if repeat {
+            return true;
+        }
+
+        if bind.is_toggle {
             self.toggle(module_id);
+        } else {
+            self.set_enabled(module_id, true);
+            self.held_modules.insert(key, module_id);
         }
 
         true
+    }
+
+    /// Disables every module currently activated through a held key.
+    pub fn release_all_holds(&mut self) {
+        let held = std::mem::take(&mut self.held_modules);
+
+        for module_id in held.into_values() {
+            self.set_enabled(module_id, false);
+        }
     }
 }
 

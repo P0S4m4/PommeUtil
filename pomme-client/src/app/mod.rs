@@ -601,6 +601,7 @@ fn is_user_input(event: &WindowEvent) -> bool {
 pub(crate) fn focus_changed(core: &mut AppCore, phase: &mut AppPhase, focused: bool) {
     let mut released = Vec::new();
     if !focused {
+        core.hck.release_all_holds();
         core.menu.end_binding_capture();
         core.input.set_binding_capture(false);
         released = core.input.release_all();
@@ -905,6 +906,18 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 let key = input::key_code(&event);
                 self.phase.transition(|mut app| {
+                    // Held module binds must receive key releases even when another
+                    // input handler is currently capturing keyboard events.
+                    if !event.state.is_pressed()
+                        && let Some(code) = key
+                        && self
+                            .core
+                            .hck
+                            .handle_keyboard_event(code, event.state, event.repeat)
+                    {
+                        return app;
+                    }
+
                     if self.core.input.captures_key_event(&event) {
                         self.core.input.on_key_event(&event);
                         return app;
@@ -959,6 +972,7 @@ impl ApplicationHandler for App {
                         && self.core.input.key_mods().alt
                     {
                         // Prevent keys held before opening from remaining active.
+                        let _ = self.core.hck.release_all_holds();
                         let _ = self.core.input.release_all();
                         let _ = self.core.input.consume_mouse_delta();
 
@@ -978,6 +992,7 @@ impl ApplicationHandler for App {
                     );
 
                     if module_input_live
+                        && event.state.is_pressed()
                         && !self.core.input.action_held(Action::DebugModifier)
                         && let Some(code) = key
                         && self

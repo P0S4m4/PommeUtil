@@ -149,6 +149,7 @@ pub struct Camera {
     /// Projection far plane, scaled with render distance (vanilla
     /// `Camera.depthFar` = render distance in blocks * 4).
     depth_far: f32,
+    zoom_factor: f32,
 }
 
 impl Camera {
@@ -176,7 +177,16 @@ impl Camera {
             hurt_dir: 0.0,
             damage_tilt_strength: 1.0,
             depth_far: MIN_FAR,
+            zoom_factor: 1.0,
         }
+    }
+
+    pub fn set_zoom_factor(&mut self, factor: f32) {
+        self.zoom_factor = if factor.is_finite() {
+            factor.clamp(1.0, 32.0)
+        } else {
+            1.0
+        };
     }
 
     pub fn set_render_distance(&mut self, chunks: u32) {
@@ -373,7 +383,7 @@ impl Camera {
         if self.death_time > 0.0 {
             fov /= death_fov_divisor(self.death_time);
         }
-        (fov * self.fluid_fov_factor).to_radians()
+        (fov * self.fluid_fov_factor / self.zoom_factor).to_radians()
     }
 
     /// Vanilla `calculateHudFov`: the hand/item projection starts at 70° and
@@ -384,7 +394,7 @@ impl Camera {
         if self.death_time > 0.0 {
             fov /= death_fov_divisor(self.death_time);
         }
-        (fov * self.fluid_fov_factor).to_radians()
+        (fov * self.fluid_fov_factor / self.zoom_factor).to_radians()
     }
 
     pub fn frustum_planes(&self) -> [[f32; 4]; 6] {

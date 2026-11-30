@@ -1388,6 +1388,10 @@ impl Renderer {
         self.camera.third_person_dist = dist.max(0.5) as f32;
     }
 
+    pub fn set_zoom_factor(&mut self, factor: f32) {
+        self.camera.set_zoom_factor(factor);
+    }
+
     pub fn update_fov_mod(&mut self, modifier: f32) {
         self.camera.update_fov_modifier(modifier);
     }

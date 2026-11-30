@@ -4302,6 +4302,14 @@ impl AppCore {
 
         // Vanilla ticks the camera FOV interpolation even while dead.
         renderer.set_base_fov(self.menu.fov as f32);
+        let zoom_factor = if self.hck.is_enabled(crate::hck::modules::ModuleId::Zoom) {
+            crate::hck::modules::render::zoom::ZOOM_FACTOR
+        } else {
+            1.0
+        };
+
+        renderer.set_zoom_factor(zoom_factor);
+
         let fov_effect_scale = self.menu.fov_effect();
         renderer.update_fov_mod(compute_fov_modifier(&game.player, fov_effect_scale));
         // TODO: lava camera fluid (no eyes_in_lava).

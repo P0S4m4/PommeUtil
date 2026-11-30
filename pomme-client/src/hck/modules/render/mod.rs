@@ -2,24 +2,18 @@ use winit::keyboard::KeyCode;
 
 use super::{Module, ModuleHooks};
 use crate::app::input::InputKey;
-use crate::renderer::pipelines::lightmap::LightmapInfo;
 use crate::hck::settings::SettingsStore;
+use crate::renderer::pipelines::lightmap::LightmapInfo;
 
-mod fullbright;
+pub(crate) mod fullbright;
+pub(crate) mod zoom;
 
 //
 // HOOKS:
 //
 pub type LightmapHook = fn(&mut LightmapInfo, &SettingsStore);
 
-pub const MODULES: &[Module] = &[Module {
-    id: fullbright::ID,
-    name: fullbright::NAME,
-    desc: fullbright::DESC,
-    default_bind: None,
-    settings: fullbright::SETTINGS,
-    hooks: ModuleHooks {
-        lightmap: Some(fullbright::on_lightmap),
-    },
-    binding_overrides: &[],
-}];
+pub const MODULES: &[Module] = &[
+    fullbright::MODULE,
+    zoom::MODULE,
+];
