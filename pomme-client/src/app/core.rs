@@ -4547,7 +4547,7 @@ impl AppCore {
                     }
 
                     settings
-                        .get_integer(crate::hck::modules::SettingId::WorldFastBreakInCreativeSpeed)
+                        .get_integer(crate::hck::modules::SettingId::WorldFastBreakInCreativeDelay)
                 })
                 .map(|delay| {
                     delay.clamp(0, i64::from(crate::player::interaction::DESTROY_COOLDOWN)) as u32

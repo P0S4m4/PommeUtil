@@ -15,9 +15,9 @@ pub const ID: ModuleId = ModuleId::FastBreak;
 pub const NAME: &str = "FastBreak";
 pub const DESC: &str = "Reduces the delay between instant block breaks.";
 
-const CREATIVE_SPEED_SETTINGS: &[SettingSpec] = &[
+const CREATIVE_DELAY_SETTING: &[SettingSpec] = &[
     SettingSpec {
-        id: SettingId::WorldFastBreakInCreativeSpeed,
+        id: SettingId::WorldFastBreakInCreativeDelay,
         name: "Delay",
         desc: "Cooldown after an instant creative block break, in ticks.",
         value: Some(SettingKind::Integer {
@@ -42,7 +42,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         value: Some(SettingKind::Bool {
             default: false,
         }),
-        children: CREATIVE_SPEED_SETTINGS,
+        children: CREATIVE_DELAY_SETTING,
         visible_when: None,
         enabled_when: None,
         binding_overrides: &[],

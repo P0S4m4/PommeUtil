@@ -66,7 +66,7 @@ pub enum SettingId {
     RenderFullBrightStrength,
 
     WorldFastBreakInCreative,
-    WorldFastBreakInCreativeSpeed,
+    WorldFastBreakInCreativeDelay,
     WorldFastBreakInSurvival,
 }
 
