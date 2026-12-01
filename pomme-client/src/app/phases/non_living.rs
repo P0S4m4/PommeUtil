@@ -1,10 +1,9 @@
 //! Each frame's draws for the non-living entities
 //! ([`crate::entity::non_living`]), as their vanilla renderers'
 //! `extractRenderState` and `submit` build them: arrows and tridents through
-//! the entity model pipeline, thrown items, fireworks and item frames through
-//! the item one, paintings and orbs as custom geometry.
-
-use std::sync::Arc;
+//! the entity model pipeline, thrown items, fireworks, item frames and lit
+//! TNT through the item one, falling blocks as moving blocks, paintings and
+//! orbs as custom geometry.
 
 use glam::{DVec3, Mat3, Mat4, Vec3};
 use pomme_registry::builtin::EntityKind;
@@ -13,12 +12,18 @@ use crate::entity::components::Position;
 use crate::entity::dimensions::EntityDimensions;
 use crate::entity::light::entity_light;
 use crate::entity::non_living::{self, NonLivingEntity, PaintingShape, is_arrow, is_item_frame};
+use crate::position::BlockPos;
 use crate::renderer::Renderer;
 use crate::renderer::chunk::block_lighter::{self, LightLevels, WorldLight};
-use crate::renderer::pipelines::custom_geometry::{CustomQuad, CustomTexture, CustomVertex};
-use crate::renderer::pipelines::entity_renderer::EntityRenderInfo;
+use crate::renderer::chunk::mesher::MeshDispatcher;
+use crate::renderer::chunk::moving_blocks::MovingBlockRender;
+use crate::renderer::pipelines::custom_geometry::{
+    CustomQuad, CustomRender, CustomTexture, CustomVertex,
+};
+use crate::renderer::pipelines::entity_renderer::{EntityRenderInfo, NO_OVERLAY, white_overlay};
 use crate::renderer::pipelines::entity_shadow::ShadowCaster;
 use crate::renderer::pipelines::item_entity::ItemRenderInfo;
+use crate::world::block::render_assets::BlockRenderView;
 
 /// The draws one frame's non-living entities add.
 #[derive(Default)]
@@ -26,12 +31,15 @@ pub struct NonLivingRenders {
     pub entities: Vec<EntityRenderInfo>,
     pub items: Vec<ItemRenderInfo>,
     pub quads: Vec<CustomQuad>,
-    /// `ExperienceOrbRenderer`'s shadow casters.
+    pub moving_blocks: Vec<MovingBlockRender>,
     pub shadows: Vec<ShadowCaster>,
 }
 
 /// `ExperienceOrbRenderer`'s `shadowRadius` and `shadowStrength`.
 const ORB_SHADOW: (f32, f32) = (0.15, 0.75);
+/// `TntRenderer`'s and `FallingBlockRenderer`'s `shadowRadius`, and the
+/// default `shadowStrength`.
+const BLOCK_SHADOW: (f32, f32) = (0.5, 1.0);
 
 pub struct Frame<'a> {
     pub world_light: &'a WorldLight<'a>,
@@ -41,6 +49,9 @@ pub struct Frame<'a> {
     pub anchor: DVec3,
     pub orientation: Mat3,
     pub partial: f32,
+    pub flames: super::flame::Flames,
+    pub block_render: BlockRenderView<'a>,
+    pub mesh_dispatcher: &'a MeshDispatcher,
     /// The glowing outline's colour for an entity, by its glowing flag and
     /// UUID.
     pub outline: &'a dyn Fn(bool, uuid::Uuid) -> Option<u32>,
@@ -98,9 +109,19 @@ fn push_entity(
         entity_light(frame.world_light, e.kind, eye, e.is_on_fire(), 0)
     };
     let relative = (*position - frame.anchor).as_vec3();
-    // TODO: a burning entity's flame (`EntityRenderDispatcher.submit`'s
-    // `submitFlame`), which every fireball shows: `AbstractHurtingProjectile`
-    // sets itself alight each tick. Pomme draws no entity fire yet.
+    // `EntityRenderDispatcher.submit`'s `submitFlame` for an entity it drew,
+    // which every fireball is: `AbstractHurtingProjectile` sets itself alight
+    // each tick.
+    let flames = |out: &mut NonLivingRenders| {
+        if super::flame::displays_fire(e.kind, e.is_on_fire()) {
+            frame.flames.push(
+                &mut out.quads,
+                relative,
+                EntityDimensions::of(e.kind),
+                light(),
+            );
+        }
+    };
     // TODO: a glowing painting's or orb's outline; the custom geometry has no
     // outline pass.
     if let Some(style) = non_living::thrown_item_style(e.kind) {
@@ -112,16 +133,18 @@ fn push_entity(
                 * Mat4::from_scale(Vec3::splat(style.scale))
                 * Mat4::from_mat3(frame.orientation);
             push_ground_item(out, renderer, e, pose, light(), outline);
+            flames(out);
         }
         return;
     }
+    flames(out);
     match e.kind {
         kind if is_arrow(kind) => out
             .entities
             .push(arrow(e, position, partial, outline, light())),
         EntityKind::FireworkRocket => {
             // `FireworkRocketEntity.shouldRender`: never while boosting a flyer.
-            if e.attached_to_entity {
+            if e.attached_to.is_some() {
                 return;
             }
             let mut pose = Mat4::from_translation(relative) * Mat4::from_mat3(frame.orientation);
@@ -133,18 +156,18 @@ fn push_entity(
             push_ground_item(out, renderer, e, pose, light(), outline);
         }
         kind if is_item_frame(kind) => item_frame(out, renderer, e, relative, light(), outline),
+        EntityKind::Tnt => {
+            tnt(out, renderer, frame, e, relative, partial, light(), outline);
+            push_shadow(out, e, position, BLOCK_SHADOW);
+        }
+        EntityKind::FallingBlock => {
+            falling_block(out, frame, e, position);
+            push_shadow(out, e, position, BLOCK_SHADOW);
+        }
         EntityKind::ExperienceOrb => {
             out.quads
                 .push(orb(e, relative, frame.orientation, partial, light()));
-            // `extractShadow` skips an invisible entity.
-            if !e.is_invisible() {
-                out.shadows.push(ShadowCaster {
-                    position: *position,
-                    radius: ORB_SHADOW.0,
-                    strength: ORB_SHADOW.1,
-                    ..Default::default()
-                });
-            }
+            push_shadow(out, e, position, ORB_SHADOW);
         }
         EntityKind::Painting => {
             if let Some(shape) = &e.painting {
@@ -158,6 +181,24 @@ fn push_entity(
             }
         }
         _ => {}
+    }
+}
+
+/// `EntityRenderer.extractShadow`'s caster, `(radius, strength)`; an
+/// invisible entity casts none.
+fn push_shadow(
+    out: &mut NonLivingRenders,
+    e: &NonLivingEntity,
+    position: Position,
+    (radius, strength): (f32, f32),
+) {
+    if !e.is_invisible() {
+        out.shadows.push(ShadowCaster {
+            position: *position,
+            radius,
+            strength,
+            ..Default::default()
+        });
     }
 }
 
@@ -179,6 +220,17 @@ fn should_render(frame: &Frame<'_>, e: &NonLivingEntity, position: DVec3) -> boo
     };
     if position.distance_squared(frame.camera) >= reach * reach {
         return false;
+    }
+    // `FallingBlockRenderer.shouldRender`: not over the same block in place.
+    if e.kind == EntityKind::FallingBlock {
+        let cell = BlockPos::containing(*e.position);
+        let placed = frame
+            .world_light
+            .chunks
+            .get_block_state(cell.x, cell.y, cell.z);
+        if falling_state(frame, e) == Some(placed) {
+            return false;
+        }
     }
     let corner = |at: DVec3| (at - frame.camera).as_vec3().to_array();
     crate::renderer::chunk::occlusion_graph::aabb_in_frustum(
@@ -237,7 +289,102 @@ fn push_ground_item(
         tints,
         model_matrix: pose * ground,
         light,
+        overlay: NO_OVERLAY,
     });
+}
+
+/// `TntRenderer.submit`: the block, swelling over the fuse's last 10 ticks
+/// and flashing white for every other 5.
+#[allow(clippy::too_many_arguments)]
+fn tnt(
+    out: &mut NonLivingRenders,
+    renderer: &mut Renderer,
+    frame: &Frame<'_>,
+    e: &NonLivingEntity,
+    relative: Vec3,
+    partial: f32,
+    light: LightLevels,
+    outline_color: Option<u32>,
+) {
+    let table = frame.block_render.block_state_table();
+    // `PrimedTnt.DEFAULT_BLOCK_STATE`: TNT's default state.
+    let state = e
+        .block_state
+        .and_then(|id| table.try_state(id))
+        .or_else(|| table.state_with("tnt", &[("unstable", "false")]));
+    let Some(block) = state.and_then(|state| renderer.block_model(frame.block_render, state))
+    else {
+        return;
+    };
+    let fuse = e.fuse as f32 - partial + 1.0;
+    let mut pose = Mat4::from_translation(relative + Vec3::new(0.0, 0.5, 0.0));
+    if fuse < 10.0 {
+        pose *= Mat4::from_scale(Vec3::splat(1.0 + tnt_swell_amount(fuse)));
+    }
+    pose *= Mat4::from_rotation_y((-90.0f32).to_radians())
+        * Mat4::from_translation(Vec3::new(-0.5, -0.5, 0.5))
+        * Mat4::from_rotation_y(90.0f32.to_radians());
+    // `TntMinecartRenderer.submitWhiteSolidBlock`.
+    let overlay = if tnt_is_lit(fuse) {
+        white_overlay(1.0)
+    } else {
+        NO_OVERLAY
+    };
+    out.items
+        .push(block.submit(pose, light, overlay, outline_color));
+}
+
+/// The state a falling block shows, if valid.
+fn falling_state(frame: &Frame<'_>, e: &NonLivingEntity) -> Option<pomme_block::BlockState> {
+    let table = frame.block_render.block_state_table();
+    e.block_state.and_then(|id| table.try_state(id))
+}
+
+/// `FallingBlockRenderer.submit`: the block meshed as a moving block, lit
+/// from the cell at its top and picking its model from where it started
+/// (`extractRenderState`).
+// TODO: a glowing one's outline; moving blocks have no outline pass.
+fn falling_block(
+    out: &mut NonLivingRenders,
+    frame: &Frame<'_>,
+    e: &NonLivingEntity,
+    position: Position,
+) {
+    let table = frame.block_render.block_state_table();
+    let Some(state) = falling_state(frame, e) else {
+        return;
+    };
+    if table.block_state_data(state).is_invisible() {
+        return;
+    }
+    let height = f64::from(EntityDimensions::of(e.kind).height);
+    let cell = BlockPos::containing(*e.position + DVec3::Y * height);
+    let base = (*position + DVec3::new(-0.5, 0.0, -0.5) - cell.corner()).as_vec3();
+    let start = e.start_pos;
+    let origin = [cell.x, cell.y, cell.z];
+    out.moving_blocks.push(MovingBlockRender {
+        origin,
+        mesh: frame.mesh_dispatcher.mesh_moving_block(
+            frame.world_light.chunks,
+            state,
+            origin,
+            [start.x, start.y, start.z],
+            base.to_array(),
+        ),
+    });
+}
+
+/// `TntRenderer.getSwellAmount`.
+pub fn tnt_swell_amount(fuse: f32) -> f32 {
+    let g = (1.0 - fuse / 10.0).clamp(0.0, 1.0);
+    let g = g * g;
+    let g = g * g;
+    g * 0.3
+}
+
+/// `TntRenderer.isLit`.
+fn tnt_is_lit(fuse: f32) -> bool {
+    fuse >= 0.0 && (fuse / 5.0) as i32 % 2 == 0
 }
 
 /// `ItemFrameRenderer.submit`: the frame model against the wall, then the
@@ -259,15 +406,10 @@ fn item_frame(
         * Mat4::from_rotation_x(e.x_rot.to_radians())
         * Mat4::from_rotation_y((180.0 - e.y_rot).to_radians());
     if !e.is_invisible() {
-        let key = crate::world::block::model::item_frame_model_key(glow);
-        renderer.ensure_item_mesh(key);
-        out.items.push(ItemRenderInfo {
-            item_name: key.into(),
-            outline_color,
-            tints: Arc::from([]),
-            model_matrix: pose,
-            light,
-        });
+        let frame = renderer.item_frame_model(glow);
+        let corner = Mat4::from_translation(Vec3::splat(-0.5));
+        out.items
+            .push(frame.submit(pose * corner, light, NO_OVERLAY, outline_color));
     }
     let Some((name, stack)) = &e.item else {
         return;
@@ -291,6 +433,7 @@ fn item_frame(
         } else {
             light
         },
+        overlay: NO_OVERLAY,
     });
 }
 
@@ -325,7 +468,7 @@ fn orb(
     };
     CustomQuad {
         texture: CustomTexture::ExperienceOrb,
-        translucent: true,
+        render: CustomRender::Translucent,
         corners: [
             vertex(-0.5, -0.25, u0, v1),
             vertex(0.5, -0.25, u1, v1),
@@ -380,7 +523,7 @@ fn painting(
             };
             let quad = |texture: &CustomTexture, corners| CustomQuad {
                 texture: texture.clone(),
-                translucent: false,
+                render: CustomRender::Solid,
                 corners,
             };
             let front_u0 = (du * (width - segment_x) as f64) as f32;
@@ -456,6 +599,23 @@ fn painting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lit_tnt_swells_over_its_last_ten_ticks() {
+        assert_eq!(tnt_swell_amount(10.0), 0.0);
+        assert_eq!(tnt_swell_amount(5.0), 0.5 * 0.5 * 0.5 * 0.5 * 0.3);
+        assert!((tnt_swell_amount(0.0) - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lit_tnt_flashes_white_for_every_other_five_ticks() {
+        let lit: Vec<bool> = [0.0, 4.9, 5.0, 9.9, 10.0, 80.0]
+            .into_iter()
+            .map(tnt_is_lit)
+            .collect();
+        assert_eq!(lit, [true, true, false, false, true, true]);
+        assert!(!tnt_is_lit(-0.5));
+    }
 
     /// The orb's sheet cells: column `icon % 4`, row `icon / 4`.
     #[test]

@@ -2,6 +2,7 @@ pub mod boat;
 pub mod body_rotation;
 pub mod components;
 pub mod dimensions;
+pub mod elytra;
 pub mod ender_dragon;
 pub mod glowing;
 pub mod light;
@@ -69,6 +70,9 @@ pub enum MetaValue {
     /// `Direction.get3DDataValue`.
     Direction(u32),
     OptionalUnsignedInt(Option<u32>),
+    /// A state id in the connection's version.
+    BlockState(u32),
+    OptionalBlockState(Option<u32>),
 }
 
 /// `ArmorStand`'s synced client flags and poses, and its last hit.
@@ -833,6 +837,8 @@ pub struct LivingEntity {
     /// Enderman screaming flag — raises the head and jitters the render
     /// position.
     pub is_creepy: bool,
+    /// `EnderMan.DATA_CARRY_STATE`'s state id.
+    pub carried_block: Option<u32>,
     /// Zombie-family conversion (drowning / villager cure) — body-yaw shake.
     pub is_converting: bool,
     /// Tamable (wolf/cat) state from the flags byte; `is_tame` is also the
@@ -848,6 +854,11 @@ pub struct LivingEntity {
     pub is_sprinting: bool,
     pub is_invisible: bool,
     pub is_glowing: bool,
+    /// The shared fall-flying flag: gliding on an elytra.
+    pub is_fall_flying: bool,
+    /// `LivingEntity.fallFlyTicks`.
+    pub fall_fly_ticks: u32,
+    pub elytra: elytra::ElytraAnimationState,
     pub is_on_fire: bool,
     /// Dye id, wolf/cat collars (vanilla default red).
     pub collar_color: u8,
@@ -904,7 +915,11 @@ pub struct LivingEntity {
     pub armor: [Option<ArmorRenderInfo>; 4],
     /// Packet-driven velocity (vanilla remote entities never integrate their
     /// own); feeds the squid body-rotation sim.
+    // TODO: a remote player eases into each packet's velocity over three
+    // ticks (`RemotePlayer.lerpMotion`).
     pub velocity: DVec3,
+    /// `ClientAvatarState.deltaMovementOnPreviousTick`.
+    pub prev_velocity: DVec3,
     /// Vanilla `wasTouchingWater`, probed per tick for aquatic kinds.
     pub is_in_water: bool,
     /// Boat control state (vanilla `AbstractBoat`); only meaningful while
@@ -976,6 +991,7 @@ pub struct LivingEntity {
     pub left_handed: bool,
     /// Creeper charged/powered flag — shows the blue aura overlay.
     pub powered: bool,
+    pub creeper: CreeperSwell,
     /// Arm-swing animation timer, counts down from `SWING_DURATION` to 0
     /// (driven by the server `Animate` packet). Drives the zombie attack
     /// swing.
@@ -1001,20 +1017,46 @@ pub struct LivingEntity {
     interp_head_y_rot_steps: i32,
 }
 
-/// A baby's (width, height) from the adult's: vanilla `BABY_DIMENSIONS`,
-/// explicit or scaled, else the generic half scale.
-pub(crate) fn baby_dimensions(kind: EntityKind, width: f32, height: f32) -> (f32, f32) {
-    let scale = match kind {
-        EntityKind::Squid | EntityKind::GlowSquid => return (0.5, 0.5),
-        EntityKind::Goat => return (0.45, 0.65),
-        EntityKind::Armadillo | EntityKind::Fox => 0.6,
-        // Their `getAgeScale`.
-        EntityKind::Dolphin => 0.65,
-        EntityKind::Turtle => 0.3,
-        EntityKind::HappyGhast => 0.2375,
-        _ => 0.5,
-    };
-    (width * scale, height * scale)
+/// Vanilla `Creeper`'s swell, which the client ticks itself from the synced
+/// `DATA_SWELL_DIR` and `DATA_IS_IGNITED`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CreeperSwell {
+    pub dir: i32,
+    pub ignited: bool,
+    swell: i32,
+    old_swell: i32,
+}
+
+impl Default for CreeperSwell {
+    fn default() -> Self {
+        Self {
+            dir: -1,
+            ignited: false,
+            swell: 0,
+            old_swell: 0,
+        }
+    }
+}
+
+impl CreeperSwell {
+    /// `Creeper.maxSwell`: the default, as the client never learns a
+    /// creeper's `Fuse`.
+    const MAX: i32 = 30;
+
+    /// `Creeper.tick` while the creeper is alive.
+    fn tick(&mut self) {
+        self.old_swell = self.swell;
+        if self.ignited {
+            self.dir = 1;
+        }
+        self.swell = (self.swell + self.dir).clamp(0, Self::MAX);
+    }
+
+    /// `Creeper.getSwelling`.
+    pub fn swelling(&self, partial_tick: f32) -> f32 {
+        let swell = self.old_swell as f32 + partial_tick * (self.swell - self.old_swell) as f32;
+        swell / (Self::MAX - 2) as f32
+    }
 }
 
 pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimensions {
@@ -1030,7 +1072,7 @@ pub(crate) fn living_entity_dimensions(entity: &LivingEntity) -> EntityDimension
         dims.height -= 0.4;
     }
     if entity.is_baby {
-        (dims.width, dims.height) = baby_dimensions(entity.entity_type, dims.width, dims.height);
+        dims = dims.baby(entity.entity_type);
     }
     dims.height *= entity.stand_height_scale();
     // TODO: `Goat.getDefaultDimensions` scales by 0.7 in `Pose.LONG_JUMPING`;
@@ -1154,6 +1196,7 @@ impl LivingEntity {
             prev_squish: 0.0,
             slime_size: 1,
             is_creepy: false,
+            carried_block: None,
             is_converting: false,
             is_sitting: false,
             is_tame: false,
@@ -1163,6 +1206,9 @@ impl LivingEntity {
             is_sprinting: false,
             is_invisible: false,
             is_glowing: false,
+            is_fall_flying: false,
+            fall_fly_ticks: 0,
+            elytra: Default::default(),
             is_on_fire: false,
             collar_color: 14,
             is_interested: false,
@@ -1202,6 +1248,7 @@ impl LivingEntity {
             equipment: HashMap::new(),
             armor: Default::default(),
             velocity: DVec3::ZERO,
+            prev_velocity: DVec3::ZERO,
             is_in_water: false,
             boat_sim: boat::BoatSim::default(),
             x_body_rot: 0.0,
@@ -1252,6 +1299,7 @@ impl LivingEntity {
             no_ai: false,
             left_handed: false,
             powered: false,
+            creeper: CreeperSwell::default(),
             swing_time: 0,
             flapping: 1.0,
             target_squish: 0.0,
@@ -1361,6 +1409,8 @@ impl LivingEntity {
         self.prev_look_dir = self.look_dir;
         self.prev_head_y_rot_deg = self.head_y_rot_deg;
         self.prev_body_y_rot_deg = self.body_y_rot_deg;
+        self.prev_velocity = self.velocity;
+        self.fall_fly_ticks = next_fall_fly_ticks(self.fall_fly_ticks, self.is_fall_flying);
 
         let interpolated = self.interpolate();
         // `EnderDragon.aiStep` replaces `LivingEntity.aiStep`.
@@ -1398,6 +1448,8 @@ impl LivingEntity {
             );
             self.interp_head_y_rot_steps -= 1;
         }
+        self.elytra
+            .tick(self.is_fall_flying, self.is_crouching, self.velocity);
     }
 
     /// Arm-swing progress 0..1 for the current frame. `swing_time` counts down,
@@ -1791,6 +1843,7 @@ impl LivingEntity {
                 self.stand_anim = (self.stand_anim + step).clamp(0.0, 6.0);
             }
             EntityKind::Slime => self.tick_squish(),
+            EntityKind::Creeper if self.health > 0.0 => self.creeper.tick(),
             EntityKind::SulfurCube => {
                 if self.sulfur_fuse > 0 {
                     self.sulfur_fuse -= 1;
@@ -2302,7 +2355,7 @@ impl EntityStore {
     /// first subclass field 18, in the 26.x numbering
     /// (`normalize_ageable_index`).
     pub fn apply_entity_data(&mut self, id: i32, index: u8, value: MetaValue) {
-        use MetaValue::{Bool, Byte, Float, Int, Long};
+        use MetaValue::{Bool, Byte, Float, Int, Long, OptionalBlockState};
         let Some(entity) = self.living.get_mut(&id) else {
             return;
         };
@@ -2325,6 +2378,7 @@ impl EntityStore {
                 entity.is_sprinting = f & 0x08 != 0;
                 entity.is_invisible = shared_flags_invisible(f);
                 entity.is_glowing = shared_flags_glowing(f);
+                entity.is_fall_flying = f & 0x80 != 0;
             }
             (_, 3, Bool(b)) => entity.custom_name_visible = b,
             (k, 5, Bool(b)) if is_boat(k) => entity.boat_sim.no_gravity = b,
@@ -2372,7 +2426,10 @@ impl EntityStore {
                 entity.wool_color = Some(w & 0x0F);
                 entity.is_sheared = w & 0x10 != 0;
             }
+            (EntityKind::Creeper, 16, Int(dir)) => entity.creeper.dir = dir,
             (EntityKind::Creeper, 17, Bool(b)) => entity.powered = b,
+            (EntityKind::Creeper, 18, Bool(b)) => entity.creeper.ignited = b,
+            (EntityKind::Enderman, 16, OptionalBlockState(state)) => entity.carried_block = state,
             (EntityKind::Enderman, 17, Bool(b)) => entity.is_creepy = b,
             // Zombie-family underwater conversion / zombie villager curing.
             (EntityKind::Zombie | EntityKind::Husk | EntityKind::Drowned, 18, Bool(b))
@@ -2931,6 +2988,11 @@ pub fn wrap_degrees(deg: f32) -> f32 {
     d
 }
 
+/// `LivingEntity.tick`'s `fallFlyTicks`: counting while gliding, else 0.
+pub fn next_fall_fly_ticks(ticks: u32, fall_flying: bool) -> u32 {
+    if fall_flying { ticks + 1 } else { 0 }
+}
+
 pub fn lerp_angle(from: f32, to: f32, alpha: f32) -> f32 {
     from + wrap_degrees(to - from) * alpha
 }
@@ -3099,6 +3161,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lit_creeper_swells_for_thirty_ticks_and_an_unlit_one_shrinks_back() {
+        let mut swell = CreeperSwell::default();
+        swell.tick();
+        assert_eq!(swell.swelling(1.0), 0.0);
+        swell.ignited = true;
+        for _ in 0..14 {
+            swell.tick();
+        }
+        assert_eq!(swell.swelling(1.0), 14.0 / 28.0);
+        assert_eq!(swell.swelling(0.5), 13.5 / 28.0);
+        for _ in 0..40 {
+            swell.tick();
+        }
+        // Capped at `maxSwell`, past the 28 the renderer scales by.
+        assert_eq!(swell.swelling(1.0), 30.0 / 28.0);
+
+        swell.ignited = false;
+        swell.dir = -1;
+        for _ in 0..40 {
+            swell.tick();
+        }
+        assert_eq!(swell.swelling(1.0), 0.0);
+    }
+
+    #[test]
     fn the_body_turns_toward_a_sideways_walk() {
         // Facing south (yaw 0) and moving east: the walk direction is -90.
         let body = turn_body(0.0, 0.0, 0.2, 0.0, false);
@@ -3144,6 +3231,16 @@ mod tests {
     fn spawn(store: &mut EntityStore, id: i32, kind: EntityKind, position: Position) {
         let uuid = uuid::Uuid::from_u128(id as u128);
         store.spawn_living(id, kind, position, LookDirection::default(), uuid);
+    }
+
+    #[test]
+    fn an_enderman_takes_and_drops_its_carried_block() {
+        let mut store = EntityStore::new();
+        spawn(&mut store, 1, EntityKind::Enderman, Position::default());
+        store.apply_entity_data(1, 16, MetaValue::OptionalBlockState(Some(9)));
+        assert_eq!(store.living[&1].carried_block, Some(9));
+        store.apply_entity_data(1, 16, MetaValue::OptionalBlockState(None));
+        assert_eq!(store.living[&1].carried_block, None);
     }
 
     #[test]
@@ -3864,6 +3961,25 @@ mod tests {
         items.spawn_item(2, uuid::Uuid::nil(), Position::default(), DVec3::ZERO);
         items.set_shared_flags(2, SHARED_FLAG_GLOWING);
         assert!(items.items[&2].is_glowing);
+    }
+
+    #[test]
+    fn a_gliding_player_counts_its_glide_ticks() {
+        let mut store = EntityStore::new();
+        spawn(&mut store, 1, EntityKind::Player, Position::default());
+        store.apply_entity_data(1, 0, MetaValue::Byte(0x80));
+        let player = store.living.get_mut(&1).unwrap();
+        assert!(player.is_fall_flying);
+        player.velocity = DVec3::new(0.0, -0.2, 1.0);
+        player.tick_interpolation();
+        let before = player.velocity;
+        player.tick_interpolation();
+        assert_eq!(player.fall_fly_ticks, 2);
+        assert_eq!(player.prev_velocity, before);
+        store.apply_entity_data(1, 0, MetaValue::Byte(0));
+        let player = store.living.get_mut(&1).unwrap();
+        player.tick_interpolation();
+        assert_eq!(player.fall_fly_ticks, 0);
     }
 
     #[test]

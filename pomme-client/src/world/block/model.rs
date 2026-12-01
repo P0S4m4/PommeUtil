@@ -599,16 +599,18 @@ impl WeightedModels {
         &self.entries[0].0
     }
 
-    /// The model at `pos`, drawn with `random(pos)` only when there's a
-    /// choice; the first without a position.
-    pub fn pick_at(
+    /// The model `random` draws, asked for only when there's a choice; the
+    /// first without one.
+    pub fn pick_with(
         &self,
-        pos: Option<[i32; 3]>,
-        random: impl FnOnce([i32; 3]) -> crate::util::JavaRandom,
+        random: impl FnOnce() -> Option<crate::util::JavaRandom>,
     ) -> &BakedModel {
-        match pos {
-            Some(pos) if self.entries.len() > 1 => self.pick(&mut random(pos)),
-            _ => self.first(),
+        if self.entries.len() > 1
+            && let Some(mut random) = random()
+        {
+            self.pick(&mut random)
+        } else {
+            self.first()
         }
     }
 
@@ -779,6 +781,8 @@ pub struct BakedItemModels {
     pub(crate) gui_transforms: HashMap<String, DisplayTransform>,
     pub ground_transforms: HashMap<String, Mat4>,
     pub tint_sources: HashMap<String, Vec<ItemTintSource>>,
+    /// Vanilla `GrassColor.getDefaultColor`, as ARGB.
+    pub default_grass_color: u32,
 }
 
 /// Vanilla 26.2 item-model tint sources. Colors keep the codec's full packed
@@ -1158,6 +1162,7 @@ pub fn bake_item_models(
         gui_transforms,
         ground_transforms,
         tint_sources,
+        default_grass_color: opaque(grass_colormap.rgb(0.5, 1.0)),
     }
 }
 

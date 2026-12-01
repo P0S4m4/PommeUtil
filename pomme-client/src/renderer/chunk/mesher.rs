@@ -13,7 +13,7 @@ use crate::shaderpack::block_ids::{BlockIds, PackBlockIds};
 use crate::world::block::model::{
     CardinalLighting, Direction, direction_from_positions, face_positions, face_uvs,
 };
-use crate::world::block::render_assets::{BlockRenderView, OwnedBlockRenderView, Tint};
+use crate::world::block::render_assets::{BlockRenderView, ModelSeed, OwnedBlockRenderView, Tint};
 use crate::world::block::{
     BlockStateData, BlockStateTable, FaceCover, FaceMask, FluidKind, MeshKind,
 };
@@ -275,28 +275,28 @@ pub struct SectionMesh {
     /// Number of leading `indices` that belong to the solid (no-discard) pass;
     /// the rest are cutout (discard) geometry.
     pub solid_index_count: u32,
-    /// Translucent (water) indices into the same `vertices`, drawn in a
-    /// separate blended pass after opaque geometry.
-    pub water_indices: Vec<u32>,
+    /// Translucent indices into the same `vertices`, drawn in a separate
+    /// blended pass after opaque geometry.
+    pub translucent_indices: Vec<u32>,
 }
 
 impl SectionMesh {
-    /// Opaque then water indices, which share one slice.
+    /// Opaque then translucent indices, which share one slice.
     pub fn index_len(&self) -> u32 {
-        (self.indices.len() + self.water_indices.len()) as u32
+        (self.indices.len() + self.translucent_indices.len()) as u32
     }
 }
 
 /// Per-section meshing accumulator: one shared vertex pool plus separate
-/// solid, cutout, and water index lists. Finalized into a [`SectionMesh`]
-/// with solid and cutout concatenated solid-first; water stays separate for
-/// the blended pass.
+/// solid, cutout, and translucent index lists. Finalized into a
+/// [`SectionMesh`] with solid and cutout concatenated solid-first;
+/// translucent stays separate for the blended pass.
 #[derive(Default)]
 struct MeshSink {
     vertices: Vec<TerrainVertex>,
     solid: Vec<u32>,
     cutout: Vec<u32>,
-    water: Vec<u32>,
+    translucent: Vec<u32>,
 }
 
 impl MeshSink {
@@ -305,35 +305,42 @@ impl MeshSink {
     /// and the vertices quantized so upload is a plain memcpy; `None` if it
     /// drew nothing. Leaves the sink empty for the next section.
     fn finish(&mut self, section_index: i32, format: TerrainFormat) -> Option<SectionMesh> {
-        let section = (!self.solid.is_empty() || !self.cutout.is_empty() || !self.water.is_empty())
-            .then(|| {
-                let mut indices = Vec::with_capacity(self.solid.len() + self.cutout.len());
-                indices.extend_from_slice(&self.solid);
-                indices.extend_from_slice(&self.cutout);
-                SectionMesh {
-                    section_index,
-                    vertices: TerrainVertices::pack(format, &self.vertices),
-                    aabb: section_aabb(&self.vertices),
-                    indices,
-                    solid_index_count: self.solid.len() as u32,
-                    water_indices: self.water.clone(),
-                }
-            });
+        let section =
+            (!self.solid.is_empty() || !self.cutout.is_empty() || !self.translucent.is_empty())
+                .then(|| {
+                    let mut indices = Vec::with_capacity(self.solid.len() + self.cutout.len());
+                    indices.extend_from_slice(&self.solid);
+                    indices.extend_from_slice(&self.cutout);
+                    SectionMesh {
+                        section_index,
+                        vertices: TerrainVertices::pack(format, &self.vertices),
+                        aabb: section_aabb(&self.vertices),
+                        indices,
+                        solid_index_count: self.solid.len() as u32,
+                        translucent_indices: self.translucent.clone(),
+                    }
+                });
         self.vertices.clear();
         self.solid.clear();
         self.cutout.clear();
-        self.water.clear();
+        self.translucent.clear();
         section
     }
 
-    /// Index list a quad's triangles go in: solid sprites render in the
-    /// no-discard pass, everything else in the discard (cutout) pass.
-    fn indices_for(&mut self, opaque: bool) -> &mut Vec<u32> {
-        if opaque {
+    /// The vertex pool and the index list a face with `region`'s sprite goes
+    /// in (`ChunkSectionLayer.byTransparency`): a partly transparent texel
+    /// makes it translucent, else a clear one cutout, else solid.
+    // TODO: vanilla reads the transparency of the quad's UV area
+    // (`FaceBakery`), not the whole sprite's.
+    fn layer_for(&mut self, region: AtlasRegion) -> (&mut Vec<TerrainVertex>, &mut Vec<u32>) {
+        let indices = if region.translucent {
+            &mut self.translucent
+        } else if region.opaque {
             &mut self.solid
         } else {
             &mut self.cutout
-        }
+        };
+        (&mut self.vertices, indices)
     }
 }
 
@@ -342,6 +349,7 @@ pub struct MovingBlockMesh {
     pub vertices: TerrainVertices,
     pub solid: Vec<u32>,
     pub cutout: Vec<u32>,
+    pub translucent: Vec<u32>,
 }
 
 pub struct ChunkMeshData {
@@ -1122,6 +1130,7 @@ impl MeshDispatcher {
         chunk_store: &ChunkStore,
         state: pomme_block::BlockState,
         cell: [i32; 3],
+        seed_pos: [i32; 3],
         base: [f32; 3],
     ) -> MovingBlockMesh {
         let [x, y, z] = cell;
@@ -1145,6 +1154,7 @@ impl MeshDispatcher {
             &mut sink,
             model_pos,
             state,
+            ModelSeed::At(seed_pos),
             &snapshot,
             self.render_view.as_view(),
             &self.uv_map,
@@ -1157,6 +1167,7 @@ impl MeshDispatcher {
             vertices: TerrainVertices::pack(self.format(), &sink.vertices),
             solid: sink.solid,
             cutout: sink.cutout,
+            translucent: sink.translucent,
         }
     }
 
@@ -1960,7 +1971,15 @@ fn mesh_chunk_snapshot(
                         }
                     }
 
-                    if matches!(kind, MeshKind::Air) {
+                    let block_state_data = snapshot.block_state_table.block_state_data(state);
+                    // `SectionCompiler.compileSections`: a block's fluid, kelp's
+                    // and a waterlogged block's alike, then its model.
+                    let fluid_mesh = if lod == 0 {
+                        fluid_mesh_kind(block_state_data.fluid().kind)
+                    } else {
+                        None
+                    };
+                    if matches!(kind, MeshKind::Air) && fluid_mesh.is_none() {
                         by += step;
                         continue;
                     }
@@ -1988,47 +2007,64 @@ fn mesh_chunk_snapshot(
                         (by - section_y) as f32,
                         (bz - world_z) as f32,
                     ];
-                    let model_offset = snapshot
-                        .block_state_table
-                        .block_state_data(state)
-                        .block_position_offset(bx, bz);
+                    let model_offset = block_state_data.block_position_offset(bx, bz);
                     let model_pos =
                         (glam::Vec3::from(block_pos) + model_offset.as_vec3()).to_array();
 
+                    // The fluid's vertices, then the model's from `model_start`.
                     let first_vertex = sink.vertices.len();
-                    let fluid = matches!(kind, MeshKind::Water | MeshKind::Lava);
+                    let mut model_start = first_vertex;
                     if lod > 0 {
                         emit_lod_cube(
                             &mut sink, block_pos, state, snapshot, registry, uv_map, bx, by, bz,
                             step,
                         );
-                    } else if let MeshKind::Water | MeshKind::Lava = kind {
-                        emit_fluid(
-                            &mut sink, kind, block_pos, state, snapshot, registry, uv_map, bx, by,
-                            bz,
-                        );
-                    } else if !emit_block_model(
-                        &mut sink, model_pos, state, snapshot, registry, uv_map, bx, by, bz,
-                    ) {
-                        let id = snapshot.block_state_table.block_state_data(state).id();
-                        if logged_missing.insert(id) {
-                            tracing::warn!("Missing model: {id}");
+                        if matches!(kind, MeshKind::Water | MeshKind::Lava) {
+                            model_start = sink.vertices.len();
+                        }
+                    } else {
+                        if let Some(fluid_kind) = fluid_mesh {
+                            emit_fluid(
+                                &mut sink, fluid_kind, block_pos, state, snapshot, uv_map, bx, by,
+                                bz,
+                            );
+                            model_start = sink.vertices.len();
+                        }
+                        if matches!(kind, MeshKind::Solid)
+                            && !emit_block_model(
+                                &mut sink,
+                                model_pos,
+                                state,
+                                ModelSeed::At([bx, by, bz]),
+                                snapshot,
+                                registry,
+                                uv_map,
+                                bx,
+                                by,
+                                bz,
+                            )
+                        {
+                            let id = block_state_data.id();
+                            if logged_missing.insert(id) {
+                                tracing::warn!("Missing model: {id}");
+                            }
                         }
                     }
                     if let Some(pack) = &snapshot.pack {
-                        let table = snapshot.block_state_table;
-                        let entity = if fluid {
-                            pack.fluid(table.fluid_block(table.block_state_data(state).fluid()))
-                        } else {
-                            pack.block(state)
-                        };
-                        for vertex in &mut sink.vertices[first_vertex..] {
-                            vertex.entity = entity;
+                        let fluid = pack.fluid(
+                            snapshot
+                                .block_state_table
+                                .fluid_block(block_state_data.fluid()),
+                        );
+                        for vertex in &mut sink.vertices[first_vertex..model_start] {
+                            vertex.entity = fluid;
+                        }
+                        let block = pack.block(state);
+                        for vertex in &mut sink.vertices[model_start..] {
+                            vertex.entity = block;
                         }
                     }
-                    if !fluid {
-                        snapshot.flatten_shade(&mut sink.vertices[first_vertex..]);
-                    }
+                    snapshot.flatten_shade(&mut sink.vertices[model_start..]);
                     by += step;
                 }
                 local_x += step;
@@ -2066,6 +2102,7 @@ fn emit_block_model(
     sink: &mut MeshSink,
     model_pos: [f32; 3],
     state: pomme_block::BlockState,
+    seed: ModelSeed,
     snapshot: &ChunkStoreSnapshot,
     registry: BlockRenderView<'_>,
     uv_map: &AtlasUVMap,
@@ -2073,8 +2110,7 @@ fn emit_block_model(
     by: i32,
     bz: i32,
 ) -> bool {
-    let pos = Some([bx, by, bz]);
-    if let Some(baked) = registry.get_baked_model(state, pos) {
+    if let Some(baked) = registry.get_baked_model(state, seed) {
         emit_quads(
             sink,
             model_pos,
@@ -2086,7 +2122,7 @@ fn emit_block_model(
             by,
             bz,
         );
-    } else if let Some(quads) = registry.get_multipart_quads(state, pos) {
+    } else if let Some(quads) = registry.get_multipart_quads(state, seed) {
         emit_quads(
             sink,
             model_pos,
@@ -2367,6 +2403,15 @@ fn should_render_face(
     }
 }
 
+/// The mesh a fluid draws as, if any.
+fn fluid_mesh_kind(kind: FluidKind) -> Option<MeshKind> {
+    match kind {
+        FluidKind::Water => Some(MeshKind::Water),
+        FluidKind::Lava => Some(MeshKind::Lava),
+        FluidKind::Empty => None,
+    }
+}
+
 fn same_fluid(block_state_data: &BlockStateData, kind: FluidKind) -> bool {
     block_state_data.fluid().kind == kind
 }
@@ -2487,6 +2532,26 @@ fn fluid_corner_heights(
     })
 }
 
+/// The still texture and tint a `kind` fluid draws with, whatever block
+/// holds it.
+fn fluid_tex_tint(
+    kind: MeshKind,
+    uv_map: &AtlasUVMap,
+    snapshot: &ChunkStoreSnapshot,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> Option<(AtlasRegion, u32)> {
+    match kind {
+        MeshKind::Water => Some((
+            uv_map.get_region("water_still"),
+            pack_tint_shifted(snapshot.water_tint(bx, by, bz)),
+        )),
+        MeshKind::Lava => Some((uv_map.get_region("lava_still"), PACKED_WHITE_SHIFTED)),
+        MeshKind::Air | MeshKind::Solid => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn block_face_tex_tint(
     state: pomme_block::BlockState,
@@ -2498,18 +2563,14 @@ fn block_face_tex_tint(
     by: i32,
     bz: i32,
 ) -> (AtlasRegion, u32) {
-    match snapshot
+    let kind = snapshot
         .block_state_table
         .block_state_data(state)
         .render()
-        .mesh_kind
-    {
-        MeshKind::Water => (
-            uv_map.get_region("water_still"),
-            pack_tint_shifted(snapshot.water_tint(bx, by, bz)),
-        ),
-        MeshKind::Lava => (uv_map.get_region("lava_still"), PACKED_WHITE_SHIFTED),
-        _ => {
+        .mesh_kind;
+    match fluid_tex_tint(kind, uv_map, snapshot, bx, by, bz) {
+        Some(fluid) => fluid,
+        None => {
             if let Some(textures) = registry.get_textures(state) {
                 let tint = tint_color(textures.tint, snapshot, state, bx, by, bz);
                 let tex_name = match dir {
@@ -2535,14 +2596,14 @@ fn emit_fluid(
     block_pos: [f32; 3],
     state: pomme_block::BlockState,
     snapshot: &ChunkStoreSnapshot,
-    registry: BlockRenderView<'_>,
     uv_map: &AtlasUVMap,
     bx: i32,
     by: i32,
     bz: i32,
 ) {
-    let (region, tint) =
-        block_face_tex_tint(state, Direction::Up, uv_map, snapshot, registry, bx, by, bz);
+    let Some((region, tint)) = fluid_tex_tint(kind, uv_map, snapshot, bx, by, bz) else {
+        return;
+    };
     // TODO: vanilla `FluidRenderer`'s per-face light positions.
     let fluid_light = block_lighter::light_coords(snapshot, [bx, by, bz])
         .max(block_lighter::light_coords(snapshot, [bx, by + 1, bz]));
@@ -2551,11 +2612,11 @@ fn emit_fluid(
     let MeshSink {
         vertices,
         solid,
-        water,
+        translucent,
         ..
     } = sink;
     let indices = if matches!(kind, MeshKind::Water) {
-        water
+        translucent
     } else {
         solid
     };
@@ -2773,7 +2834,7 @@ fn emit_lod_cube(
                 tint,
             });
         }
-        sink.indices_for(region.opaque).extend_from_slice(&[
+        sink.layer_for(region).1.extend_from_slice(&[
             base,
             base + 1,
             base + 2,
@@ -2839,8 +2900,8 @@ pub(crate) const CUBE_FACE_DIRS: [Direction; 6] = [
     Direction::West,
 ];
 
-/// Emit a face into the index list picked by the quad's sprite opacity
-/// (solid vs cutout pass). Fluids route explicitly via [`emit_face_into`].
+/// Emit a face into the index list its sprite picks ([`MeshSink::layer_for`]).
+/// Fluids route explicitly via [`emit_face_into`].
 #[allow(clippy::too_many_arguments)]
 fn emit_face(
     sink: &mut MeshSink,
@@ -2852,14 +2913,7 @@ fn emit_face(
     region: AtlasRegion,
     tint: u32,
 ) {
-    let opaque = region.opaque;
-    let MeshSink {
-        vertices,
-        solid,
-        cutout,
-        ..
-    } = sink;
-    let indices = if opaque { solid } else { cutout };
+    let (vertices, indices) = sink.layer_for(region);
     emit_face_into(
         vertices, indices, block_pos, positions, direction, uvs, lights, region, tint,
     );
@@ -3034,6 +3088,38 @@ mod fluid_height_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::{AtlasRegion, LightLevels, MeshSink, VertexLight, emit_face};
+
+    #[test]
+    fn a_face_goes_to_the_layer_its_sprites_transparency_picks() {
+        let layer = |opaque, translucent| {
+            let mut sink = MeshSink::default();
+            let region = AtlasRegion {
+                opaque,
+                translucent,
+                ..AtlasRegion::UNIT
+            };
+            let light = [VertexLight::flat(1.0, LightLevels::new(15, 0)); 4];
+            emit_face(
+                &mut sink,
+                [0.0; 3],
+                &[[0.0; 3]; 4],
+                None,
+                &[[0.0; 2]; 4],
+                light,
+                region,
+                0,
+            );
+            [sink.solid.len(), sink.cutout.len(), sink.translucent.len()]
+        };
+        assert_eq!(layer(true, false), [6, 0, 0]);
+        assert_eq!(layer(false, false), [0, 6, 0]);
+        assert_eq!(layer(false, true), [0, 0, 6]);
     }
 }
 

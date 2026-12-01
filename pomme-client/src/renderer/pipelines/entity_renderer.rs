@@ -93,6 +93,28 @@ pub struct LlamaDecor {
     pub has_chest: bool,
 }
 
+/// Whether `kind`'s renderer has vanilla's `WingsLayer`: players, armor
+/// stands and every `HumanoidMobRenderer`.
+fn wears_wings(kind: EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::Player
+            | EntityKind::ArmorStand
+            | EntityKind::Zombie
+            | EntityKind::Husk
+            | EntityKind::Drowned
+            | EntityKind::ZombieVillager
+            | EntityKind::Skeleton
+            | EntityKind::Stray
+            | EntityKind::Bogged
+            | EntityKind::Parched
+            | EntityKind::WitherSkeleton
+            | EntityKind::Piglin
+            | EntityKind::PiglinBrute
+            | EntityKind::ZombifiedPiglin
+    )
+}
+
 /// Armor slots in `EntityRenderInfo::armor` order.
 pub const ARMOR_SLOTS: [EquipmentSlot; 4] = [
     EquipmentSlot::Head,
@@ -100,12 +122,66 @@ pub const ARMOR_SLOTS: [EquipmentSlot; 4] = [
     EquipmentSlot::Legs,
     EquipmentSlot::Feet,
 ];
+const CHEST_SLOT: usize = 1;
 const LEGS_SLOT: usize = 2;
 /// Vanilla `HumanoidArmorLayer.submit` order: chest, legs, feet, head.
-pub(crate) const ARMOR_SUBMIT_ORDER: [usize; 4] = [1, LEGS_SLOT, 3, 0];
+pub(crate) const ARMOR_SUBMIT_ORDER: [usize; 4] = [CHEST_SLOT, LEGS_SLOT, 3, 0];
 
 pub fn armor_render_infos(items: &[ItemStack]) -> [Option<ArmorRenderInfo>; 4] {
     std::array::from_fn(|i| armor_render_info(items.get(i), ARMOR_SLOTS[i]))
+}
+
+/// A glider's render state: `AvatarRenderState`'s flight data and
+/// `HumanoidRenderState.speedValue`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FallFlyingPose {
+    /// `fallFlyingTimeInTicks`.
+    pub ticks: f32,
+    /// `flyingYRot`, radians: from where the glider looks to where it moves,
+    /// when both are off vertical.
+    pub y_rot: Option<f32>,
+    /// What the limbs' swing is divided by.
+    pub speed_value: f32,
+}
+
+impl FallFlyingPose {
+    /// `AvatarRenderer.extractFlightData` and `extractHumanoidRenderState`,
+    /// for a glider looking at the interpolated `x_rot_deg`, `y_rot_deg`.
+    pub fn new(
+        fall_fly_ticks: u32,
+        partial_tick: f32,
+        (x_rot_deg, y_rot_deg): (f32, f32),
+        prev_velocity: glam::DVec3,
+        velocity: glam::DVec3,
+    ) -> Self {
+        let look = crate::physics::movement::view_vector(x_rot_deg, y_rot_deg);
+        // `Vec3.lerp`.
+        let movement = prev_velocity + (velocity - prev_velocity) * f64::from(partial_tick);
+        let horizontal = |v: glam::DVec3| glam::DVec3::new(v.x, 0.0, v.z);
+        let min = f64::from(1.0e-5_f32);
+        let y_rot = (horizontal(movement).length_squared() > min
+            && horizontal(look).length_squared() > min)
+            .then(|| {
+                let dot = horizontal(movement)
+                    .normalize()
+                    .dot(horizontal(look).normalize());
+                let sign = movement.x * look.z - movement.z * look.x;
+                // `Math.signum`, which is 0 for 0.
+                let signum = if sign == 0.0 { 0.0 } else { sign.signum() };
+                (signum * dot.abs().min(1.0).acos()) as f32
+            });
+        let speed_value = (velocity.length_squared() as f32) / 0.2;
+        Self {
+            ticks: fall_fly_ticks as f32 + partial_tick,
+            y_rot,
+            speed_value: (speed_value * speed_value * speed_value).max(1.0),
+        }
+    }
+
+    /// `AvatarRenderState.fallFlyingScale`.
+    pub fn scale(self) -> f32 {
+        (self.ticks * self.ticks / 100.0).clamp(0.0, 1.0)
+    }
 }
 
 pub struct EntityRenderInfo {
@@ -120,6 +196,10 @@ pub struct EntityRenderInfo {
     pub sleeping_eye_height: f32,
     pub is_baby: bool,
     pub is_crouching: bool,
+    /// Gliding on an elytra (`HumanoidRenderState.isFallFlying`).
+    pub fall_flying: Option<FallFlyingPose>,
+    /// `HumanoidRenderState.elytraRotX`, `Y` and `Z`.
+    pub elytra_rot: glam::Vec3,
     pub walk_anim_pos: f32,
     pub walk_anim_speed: f32,
     pub entity_kind: EntityKind,
@@ -128,6 +208,8 @@ pub struct EntityRenderInfo {
     pub armor: [Option<ArmorRenderInfo>; 4],
     /// Vanilla `ArmedEntityRenderState`'s right then left hand items.
     pub held_items: [Option<(String, pomme_item::ItemStackData)>; 2],
+    /// The block its block layer draws.
+    pub layer_block: Option<pomme_block::BlockState>,
     pub variant_index: u32,
     pub overlay_tints: [Option<[f32; 4]>; MAX_OVERLAYS],
     /// Per-slot overlay texture variant (villager type/profession/level).
@@ -137,6 +219,8 @@ pub struct EntityRenderInfo {
     pub head_y_offset: f32,
     pub head_x_rot_deg_override: Option<f32>,
     pub has_red_overlay: bool,
+    /// `LivingEntityRenderer.getWhiteOverlayProgress`.
+    pub white_overlay_progress: f32,
     pub rowing_time_left: f32,
     pub rowing_time_right: f32,
     pub death_time: f32,
@@ -219,6 +303,9 @@ pub struct EntityRenderInfo {
     /// Extra scale applied after the entity rotation (slime size + squish),
     /// shared by base and overlay draws.
     pub body_transform: Option<glam::Mat4>,
+    /// Where a GUI box puts the entity, in its pixel space
+    /// ([`EntityRenderer::draw_in_gui`]): before everything else.
+    pub gui_pose: Option<glam::Mat4>,
     /// Interpolated entity age in ticks; drives the undead idle arm bob.
     pub age_in_ticks: f32,
     /// Arm-swing progress 0..1; drives the zombie attack swing.
@@ -233,6 +320,9 @@ pub struct EntityRenderInfo {
     pub visibility: Visibility,
     /// Vanilla `EntityRenderState.lightCoords`.
     pub light: LightLevels,
+    /// `EntityRenderState.displayFireAnimation`: the box a burning entity's
+    /// flames fit.
+    pub flame: Option<crate::entity::dimensions::EntityDimensions>,
     pub pack_shadow: PackShadow,
 }
 
@@ -250,12 +340,15 @@ impl Default for EntityRenderInfo {
             sleeping_eye_height: crate::player::STANDING_EYE_HEIGHT,
             is_baby: false,
             is_crouching: false,
+            fall_flying: None,
+            elytra_rot: glam::Vec3::ZERO,
             walk_anim_pos: 0.0,
             walk_anim_speed: 0.0,
             entity_kind: EntityKind::Player,
             player_uuid: None,
             armor: Default::default(),
             held_items: Default::default(),
+            layer_block: None,
             variant_index: 0,
             overlay_tints: [None; MAX_OVERLAYS],
             overlay_variants: [0; MAX_OVERLAYS],
@@ -263,6 +356,7 @@ impl Default for EntityRenderInfo {
             head_y_offset: 0.0,
             head_x_rot_deg_override: None,
             has_red_overlay: false,
+            white_overlay_progress: 0.0,
             rowing_time_left: 0.0,
             rowing_time_right: 0.0,
             death_time: 0.0,
@@ -315,6 +409,7 @@ impl Default for EntityRenderInfo {
             golem_offer_flower_ticks: 0,
             base_tint: WHITE_TINT,
             body_transform: None,
+            gui_pose: None,
             age_in_ticks: 0.0,
             attack_time: 0.0,
             skip_cull: false,
@@ -322,6 +417,7 @@ impl Default for EntityRenderInfo {
             visibility: Visibility::Visible,
             shadow: Default::default(),
             light: LightLevels::FULL_BRIGHT,
+            flame: None,
             pack_shadow: PackShadow::Entity,
         }
     }
@@ -353,6 +449,15 @@ pub enum Visibility {
     Seen,
     /// Invisible to the viewer.
     Hidden,
+}
+
+/// Where [`EntityRenderer::draw`] draws: for the camera, into a shader
+/// pack's shadow map, or in a GUI box.
+#[derive(Clone, Copy, PartialEq)]
+pub enum DrawTarget {
+    Camera,
+    Shadow(super::shaderpack::ShadowCasters),
+    Gui,
 }
 
 /// Vanilla's `0x26` alpha on a `Seen` mob's body.
@@ -446,6 +551,7 @@ struct ArmorLayerDef {
 struct ArmorAssetDef {
     humanoid: Vec<ArmorLayerDef>,
     leggings: Vec<ArmorLayerDef>,
+    wings: Vec<ArmorLayerDef>,
     llama_body: Vec<ArmorLayerDef>,
     happy_ghast_body: Vec<ArmorLayerDef>,
 }
@@ -489,6 +595,7 @@ fn rgb_tint(rgb: u32) -> [f32; 4] {
 struct ArmorAsset {
     humanoid: Vec<ArmorTextureLayer>,
     leggings: Vec<ArmorTextureLayer>,
+    wings: Vec<ArmorTextureLayer>,
     llama_body: Vec<ArmorTextureLayer>,
     happy_ghast_body: Vec<ArmorTextureLayer>,
 }
@@ -509,6 +616,8 @@ struct ArmorMeshes {
     baby_llama_decor: ArmorMesh,
     /// `HAPPY_GHAST_HARNESS` adult and baby.
     happy_ghast_harness: [ArmorMesh; 2],
+    /// `ELYTRA` and `ELYTRA_BABY`.
+    elytra: [ArmorMesh; 2],
 }
 
 impl MobEntry {
@@ -578,7 +687,7 @@ fn expected_variant_count(kind: EntityKind) -> Option<usize> {
 /// Vanilla `OverlayTexture` hurt pixel (ARGB 0xB2FF0000): rgb is the overlay
 /// color, `a` is how much of the base color survives the mix.
 const HURT_OVERLAY: [f32; 4] = [1.0, 0.0, 0.0, 178.0 / 255.0];
-const NO_OVERLAY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+pub(crate) const NO_OVERLAY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 pub(super) const ENTITY_ALPHA_CUTOFF: f32 = 0.5;
 pub(crate) const ARMOR_ALPHA_CUTOFF: f32 = 0.1;
 
@@ -727,10 +836,14 @@ fn load_armor_asset_defs(resources: &dyn ResourceManager) -> HashMap<String, Arm
             };
             let humanoid = layers("humanoid");
             let leggings = layers("humanoid_leggings");
+            // TODO: `use_player_texture`, which draws the wearer's cape
+            // instead; pomme has no capes yet.
+            let wings = layers("wings");
             let llama_body = layers("llama_body");
             let happy_ghast_body = layers("happy_ghast_body");
             (!humanoid.is_empty()
                 || !leggings.is_empty()
+                || !wings.is_empty()
                 || !llama_body.is_empty()
                 || !happy_ghast_body.is_empty())
             .then_some((
@@ -738,6 +851,7 @@ fn load_armor_asset_defs(resources: &dyn ResourceManager) -> HashMap<String, Arm
                 ArmorAssetDef {
                     humanoid,
                     leggings,
+                    wings,
                     llama_body,
                     happy_ghast_body,
                 },
@@ -794,6 +908,7 @@ fn load_armor_assets(
                 ArmorAsset {
                     humanoid: def.humanoid.into_iter().map(build).collect(),
                     leggings: def.leggings.into_iter().map(build).collect(),
+                    wings: def.wings.into_iter().map(build).collect(),
                     llama_body: def.llama_body.into_iter().map(build).collect(),
                     happy_ghast_body: def.happy_ghast_body.into_iter().map(build).collect(),
                 },
@@ -831,6 +946,8 @@ fn build_armor_meshes(device: &rhi::backend::Device) -> ArmorMeshes {
         happy_ghast_harness: [false, true].map(|baby| {
             build_armor_mesh(device, entity_model::bake_happy_ghast_harness_model(baby))
         }),
+        elytra: [false, true]
+            .map(|baby| build_armor_mesh(device, entity_model::bake_elytra_model(baby))),
     }
 }
 
@@ -840,6 +957,7 @@ fn destroy_armor_assets(device: &rhi::backend::Device, assets: &mut HashMap<Stri
             .humanoid
             .into_iter()
             .chain(asset.leggings)
+            .chain(asset.wings)
             .chain(asset.llama_body)
             .chain(asset.happy_ghast_body)
     }) {
@@ -915,6 +1033,11 @@ pub struct EntityRenderer {
     instance_buffers: Vec<rhi::backend::Buffer>,
     /// The same for a shader pack's shadow pass, which draws first.
     shadow_instance_buffers: Vec<rhi::backend::Buffer>,
+    /// The camera and instances for an entity drawn in a GUI box
+    /// ([`Self::draw_in_gui`]).
+    gui_camera_sets: Vec<rhi::backend::BindGroup>,
+    gui_camera_buffers: Vec<rhi::backend::Buffer>,
+    gui_instance_buffers: Vec<rhi::backend::Buffer>,
     texture_sampler: rhi::backend::Sampler,
     /// REPEAT-wrap sampler for the scrolling swirl overlay.
     texture_sampler_repeat: rhi::backend::Sampler,
@@ -2465,12 +2588,16 @@ impl EntityRenderer {
 
         let defs = mob_definitions();
 
-        let (camera_sets, camera_buffers) = util::create_uniform_sets(
-            device,
-            camera_layout,
-            size_of::<CameraUniform>() as u64,
-            "entity_camera_uniform",
-        );
+        let camera_uniforms = |label| {
+            util::create_uniform_sets(
+                device,
+                camera_layout,
+                size_of::<CameraUniform>() as u64,
+                label,
+            )
+        };
+        let (camera_sets, camera_buffers) = camera_uniforms("entity_camera_uniform");
+        let (gui_camera_sets, gui_camera_buffers) = camera_uniforms("entity_gui_camera_uniform");
         // Per-instance data is a vertex buffer (bound at binding 1), not an SSBO:
         // MoltenVK can't translate a storage-buffer read in a vertex shader.
         let instances = |label| {
@@ -2483,6 +2610,7 @@ impl EntityRenderer {
         };
         let instance_buffers = instances("entity_instances");
         let shadow_instance_buffers = instances("entity_shadow_instances");
+        let gui_instance_buffers = instances("entity_gui_instances");
 
         let texture_sampler = rhi::backend::create_sampler(device, &rhi::SamplerDesc::NEAREST);
         let texture_sampler_repeat =
@@ -2567,6 +2695,9 @@ impl EntityRenderer {
             pack_binding: None,
             instance_buffers,
             shadow_instance_buffers,
+            gui_camera_sets,
+            gui_camera_buffers,
+            gui_instance_buffers,
             texture_sampler,
             texture_sampler_repeat,
             mobs,
@@ -2624,6 +2755,31 @@ impl EntityRenderer {
     pub fn update_camera(&mut self, frame: usize, uniform: &CameraUniform) {
         let bytes = bytemuck::bytes_of(uniform);
         self.camera_buffers[frame].write(bytes);
+    }
+
+    /// Vanilla `GuiEntityRenderer`: `info`, posed in GUI pixel space by its
+    /// [`EntityRenderInfo::gui_pose`], drawn through `view_proj` and lit by
+    /// `Lighting.Entry.ENTITY_IN_UI`. The caller clears and scissors the box.
+    pub fn draw_in_gui(
+        &mut self,
+        pass: &mut rhi::backend::RenderPassEncoder,
+        frame: usize,
+        info: &EntityRenderInfo,
+        view_proj: glam::Mat4,
+    ) {
+        let uniform = CameraUniform::with_view_proj(view_proj).with_entity_in_ui_light();
+        self.gui_camera_buffers[frame].write(bytemuck::bytes_of(&uniform));
+        let everywhere = [[0.0, 0.0, 0.0, 1.0]; 6];
+        self.draw(
+            pass,
+            frame,
+            std::slice::from_ref(info),
+            &everywhere,
+            glam::DVec3::ZERO,
+            glam::DVec3::ZERO,
+            f32::MAX,
+            DrawTarget::Gui,
+        );
     }
 
     pub fn update_player_skin(
@@ -2743,6 +2899,8 @@ impl EntityRenderer {
     ) -> Vec<DrawRecord> {
         let mut records = Vec::new();
         for (vi, v) in vis.iter().enumerate() {
+            // Equipment moves with the wearer's own animation.
+            let worn = |model: &BakedEntityModel| self.compute_anim(v.entry.anim, model, v.info);
             if let Some(decor) = &v.info.llama_decor {
                 let mesh = if v.info.is_baby {
                     &self.armor_meshes.baby_llama_decor
@@ -2750,12 +2908,12 @@ impl EntityRenderer {
                     &self.armor_meshes.llama_decor[decor.has_chest as usize]
                 };
                 let layers = self.equipment_layers(&decor.equipment, |asset| &asset.llama_body);
-                self.push_equipment_draws(vi, v, mesh, layers, instances, &mut records);
+                self.push_equipment_draws(vi, v, mesh, layers, worn, instances, &mut records);
             }
             if let Some(harness) = &v.info.happy_ghast_harness {
                 let mesh = &self.armor_meshes.happy_ghast_harness[v.info.is_baby as usize];
                 let layers = self.equipment_layers(harness, |asset| &asset.happy_ghast_body);
-                self.push_equipment_draws(vi, v, mesh, layers, instances, &mut records);
+                self.push_equipment_draws(vi, v, mesh, layers, worn, instances, &mut records);
             }
             for slot in ARMOR_SUBMIT_ORDER {
                 let Some(armor) = &v.info.armor[slot] else {
@@ -2768,21 +2926,34 @@ impl EntityRenderer {
                     continue;
                 };
                 let layers = self.armor_layers(armor, slot);
-                self.push_equipment_draws(vi, v, mesh, layers, instances, &mut records);
+                self.push_equipment_draws(vi, v, mesh, layers, worn, instances, &mut records);
+            }
+            // Vanilla `WingsLayer`: the chest item's `wings` layers.
+            if wears_wings(v.info.entity_kind)
+                && let Some(chest) = &v.info.armor[CHEST_SLOT]
+            {
+                let mesh = &self.armor_meshes.elytra[v.info.is_baby as usize];
+                let layers = self.equipment_layers(chest, |asset| &asset.wings);
+                let anim = |model: &BakedEntityModel| {
+                    entity_model::compute_elytra_anim(model, v.info.elytra_rot, v.info.is_crouching)
+                };
+                self.push_equipment_draws(vi, v, mesh, layers, anim, instances, &mut records);
             }
         }
         records
     }
 
-    /// One draw per part per equipment layer, posed by the mob's animation.
+    /// One draw per part per equipment layer, posed by `anim`.
     // TODO: armor trims and foil (`EquipmentLayerRenderer`) need a trim atlas
     // and an entity glint pass.
+    #[allow(clippy::too_many_arguments)]
     fn push_equipment_draws(
         &self,
         vi: usize,
         v: &VisEntity<'_>,
         mesh: &ArmorMesh,
         layers: impl Iterator<Item = (rhi::backend::BindGroup, [f32; 4])>,
+        anim: impl FnOnce(&BakedEntityModel) -> entity_model::PartAnim,
         instances: &mut Instances,
         records: &mut Vec<DrawRecord>,
     ) {
@@ -2790,8 +2961,7 @@ impl EntityRenderer {
         if layers.peek().is_none() {
             return;
         }
-        let anim = self.compute_anim(v.entry.anim, &mesh.model, v.info);
-        let part_transforms = mesh.model.compute_part_transforms(&anim);
+        let part_transforms = mesh.model.compute_part_transforms(&anim(&mesh.model));
         for (texture_set, tint) in layers {
             for (part, (start, part_count)) in mesh.model.part_ranges.iter().enumerate() {
                 if *part_count == 0 {
@@ -2851,10 +3021,11 @@ impl EntityRenderer {
             ),
             AnimationType::Humanoid => entity_model::compute_humanoid_anim(
                 model,
-                info.head_x_rot_deg,
+                // `HumanoidModel.setupAnim` pins a glider's head at -45.
+                info.fall_flying.map_or(info.head_x_rot_deg, |_| -45.0),
                 local_head_y,
                 info.walk_anim_pos,
-                info.walk_anim_speed,
+                info.walk_anim_speed / info.fall_flying.map_or(1.0, |glide| glide.speed_value),
                 info.is_crouching,
                 info.is_passenger,
             ),
@@ -2866,6 +3037,7 @@ impl EntityRenderer {
                 info.walk_anim_speed,
                 info.age_in_ticks,
                 info.is_creepy,
+                info.layer_block.is_some(),
             ),
             AnimationType::Zombie => entity_model::compute_zombie_anim(
                 model,
@@ -3144,7 +3316,8 @@ impl EntityRenderer {
             // with the body like vanilla.
             body_y_rot_deg += (info.age_in_ticks.floor() * 3.25).cos() * std::f32::consts::PI * 0.4;
         }
-        let translation = glam::Mat4::from_translation((*info.position - anchor).as_vec3());
+        let translation = info.gui_pose.unwrap_or(glam::Mat4::IDENTITY)
+            * glam::Mat4::from_translation((*info.position - anchor).as_vec3());
         // Vanilla `LivingEntityRenderer.submit`'s bed offset, then
         // `setupRotations`: death wins over the sleeping pose.
         // TODO: vanilla keys these on `Pose.SLEEPING`; pomme on SLEEPING_POS,
@@ -3172,6 +3345,19 @@ impl EntityRenderer {
             base *= glam::Mat4::from_rotation_y(angle.to_radians())
                 * glam::Mat4::from_rotation_z(flip_degrees(info.entity_kind).to_radians())
                 * glam::Mat4::from_rotation_y(270.0_f32.to_radians());
+        }
+        // `AvatarRenderer.setupRotations`: a gliding player leans into the
+        // glide and turns toward where it moves.
+        if let Some(glide) = info
+            .fall_flying
+            .filter(|_| info.entity_kind == EntityKind::Player)
+        {
+            base *= glam::Mat4::from_rotation_x(
+                (glide.scale() * (-90.0 - info.head_x_rot_deg)).to_radians(),
+            );
+            if let Some(y_rot) = glide.y_rot {
+                base *= glam::Mat4::from_rotation_y(y_rot);
+            }
         }
         // body_transform sits before the parts (whose root transforms carry
         // the convention's X flip), matching vanilla's setupRotations order.
@@ -3211,6 +3397,24 @@ impl EntityRenderer {
         ) {
             return None;
         }
+        let [right, left] = self.part_frames(info, anchor, ["right_arm", "left_arm"])?;
+        // `ItemInHandLayer.useBabyOffset`: never for an armor stand.
+        let baby_offset = info.is_baby && info.entity_kind != EntityKind::ArmorStand;
+        Some([
+            right * held_item::arm_to_item(true, baby_offset),
+            left * held_item::arm_to_item(false, baby_offset),
+        ])
+    }
+
+    /// `ModelPart.translateAndRotate` for each of `names`, posed as `info`
+    /// draws: where a layer attached to that part starts, relative to
+    /// `anchor`, in vanilla's frame.
+    fn part_frames<const N: usize>(
+        &self,
+        info: &EntityRenderInfo,
+        anchor: glam::DVec3,
+        names: [&str; N],
+    ) -> Option<[glam::Mat4; N]> {
         let entry = self.mobs.get(&info.entity_kind)?;
         let variant = entry.base_variant(info.is_baby, self.effective_variant_index(info));
         let mut anim = self.compute_anim(entry.anim, &variant.model, info);
@@ -3219,17 +3423,91 @@ impl EntityRenderer {
             anim.scale.retain(|&(_, scale)| scale != glam::Vec3::ZERO);
         }
         let parts = variant.model.compute_part_transforms(&anim);
-        // `ItemInHandLayer.useBabyOffset`: never for an armor stand.
-        let baby_offset = info.is_baby && info.entity_kind != EntityKind::ArmorStand;
         let entity = Self::entity_matrix(info, anchor);
         // Part frames are vanilla's with Y negated (the bake negates it), so
         // the layer's steps go through the mirror back to vanilla's frame.
         let y_mirror = glam::Mat4::from_scale(glam::Vec3::new(1.0, -1.0, 1.0));
-        let hand = |name: &str, right_arm: bool| {
-            let arm = variant.model.parts.iter().position(|p| p.name == name)?;
-            Some(entity * parts[arm] * y_mirror * held_item::arm_to_item(right_arm, baby_offset))
+        let mut frames = [glam::Mat4::IDENTITY; N];
+        for (frame, name) in frames.iter_mut().zip(names) {
+            let part = variant.model.parts.iter().position(|p| p.name == name)?;
+            *frame = entity * parts[part] * y_mirror;
+        }
+        Some(frames)
+    }
+
+    /// Vanilla's block layers (`CarriedBlockLayer`, `MushroomCowMushroomLayer`,
+    /// `SnowGolemHeadLayer`): where each of `info`'s layer blocks sits, at the
+    /// block's corner relative to `anchor`, and the overlay it takes.
+    // TODO: an invisible glowing mooshroom's or snow golem's block as an
+    // outline only (`submitOnlyOutline`); the item pipeline outlines only
+    // what it draws.
+    pub fn block_layer_poses(
+        &self,
+        info: &EntityRenderInfo,
+        anchor: glam::DVec3,
+    ) -> (Vec<glam::Mat4>, [f32; 4]) {
+        use glam::{Mat4, Vec3};
+        let rot_y = |degrees: f32| Mat4::from_rotation_y(degrees.to_radians());
+        // `LivingEntityRenderer.submit`'s model frame, which layers start in.
+        let root = || {
+            Self::entity_matrix(info, anchor)
+                * Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0))
+                * Mat4::from_translation(Vec3::new(0.0, -1.501, 0.0))
         };
-        Some([hand("right_arm", true)?, hand("left_arm", false)?])
+        // The mushroom and pumpkin layers' last steps onto the block's corner.
+        let to_corner =
+            |scale: Vec3| Mat4::from_scale(scale) * Mat4::from_translation(Vec3::splat(-0.5));
+        let mushroom = to_corner(Vec3::new(-1.0, -1.0, 1.0));
+        let shown = info.visibility == Visibility::Visible;
+        let poses = match info.entity_kind {
+            EntityKind::Enderman => vec![
+                root()
+                    * Mat4::from_translation(Vec3::new(0.0, 0.6875, -0.75))
+                    * Mat4::from_rotation_x(20.0f32.to_radians())
+                    * rot_y(45.0)
+                    * Mat4::from_translation(Vec3::new(0.25, 0.1875, 0.25))
+                    * Mat4::from_scale(Vec3::new(-0.5, -0.5, 0.5))
+                    * rot_y(90.0),
+            ],
+            EntityKind::Mooshroom if !info.is_baby && shown => {
+                let body = root() * Mat4::from_translation(Vec3::new(0.2, -0.35, 0.5));
+                let head = self.part_frames(info, anchor, ["head"]);
+                [
+                    Some(body * rot_y(-48.0) * mushroom),
+                    Some(
+                        body * rot_y(42.0)
+                            * Mat4::from_translation(Vec3::new(0.1, 0.0, -0.6))
+                            * rot_y(-48.0)
+                            * mushroom,
+                    ),
+                    head.map(|[head]| {
+                        head * Mat4::from_translation(Vec3::new(0.0, -0.7, -0.2))
+                            * rot_y(-78.0)
+                            * mushroom
+                    }),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            }
+            EntityKind::SnowGolem if shown => self
+                .part_frames(info, anchor, ["head"])
+                .map(|[head]| {
+                    head * Mat4::from_translation(Vec3::new(0.0, -0.34375, 0.0))
+                        * rot_y(180.0)
+                        * to_corner(Vec3::new(0.625, -0.625, -0.625))
+                })
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
+        // `getOverlayCoords(state, 0)`; the carried block takes none.
+        let overlay = if info.entity_kind == EntityKind::Enderman {
+            NO_OVERLAY
+        } else {
+            overlay_color(info, 0.0)
+        };
+        (poses, overlay)
     }
 
     /// Draws `entities` for the camera, or into a shader pack's shadow maps
@@ -3244,9 +3522,9 @@ impl EntityRenderer {
         anchor: glam::DVec3,
         eye: glam::DVec3,
         cull_dist: f32,
-        shadow: Option<super::shaderpack::ShadowCasters>,
+        target: DrawTarget,
     ) {
-        if shadow.is_none() {
+        if target == DrawTarget::Camera {
             self.outline_records = Default::default();
             self.pack_layers = Default::default();
         }
@@ -3265,9 +3543,10 @@ impl EntityRenderer {
                 let Some(entry) = self.mobs.get(&info.entity_kind) else {
                     continue;
                 };
-                let drawn = match shadow {
-                    Some(casters) => casters.casts(info.pack_shadow),
-                    None => info.pack_shadow != PackShadow::FirstPersonPlayer,
+                let drawn = match target {
+                    DrawTarget::Shadow(casters) => casters.casts(info.pack_shadow),
+                    DrawTarget::Camera => info.pack_shadow != PackShadow::FirstPersonPlayer,
+                    DrawTarget::Gui => true,
                 };
                 if !drawn || !info.skip_cull && !entity_visible(info, frustum, eye, cull_dist) {
                     continue;
@@ -3308,7 +3587,8 @@ impl EntityRenderer {
                     .entry
                     .base_variant(v.info.is_baby, self.effective_variant_index(v.info));
                 let texture_set = self.player_texture_set(v.info, base.texture_set);
-                let member = (vi, v.info.base_tint, hurt_color(v.info), [0.0, 0.0]);
+                let overlay = overlay_color(v.info, v.info.white_overlay_progress);
+                let member = (vi, v.info.base_tint, overlay, [0.0, 0.0]);
                 match body_route(v.info) {
                     Route::Draw if base.overlay_kind == OverlayKind::OpaqueCulled => {
                         culled.add(base, texture_set, member);
@@ -3345,7 +3625,7 @@ impl EntityRenderer {
                         _ => continue,
                     };
                     if let Some(tint) = v.info.overlay_tints[slot] {
-                        let member = (vi, tint, hurt_color(v.info), [0.0, 0.0]);
+                        let member = (vi, tint, overlay_color(v.info, 0.0), [0.0, 0.0]);
                         add_layer(v.info, overlay, member, group, &mut outline_only);
                     }
                 }
@@ -3404,22 +3684,29 @@ impl EntityRenderer {
             );
         }
         let bytes = bytemuck::cast_slice(&instances.data[..count]);
-        let buffer = if shadow.is_some() {
-            &mut self.shadow_instance_buffers[frame]
-        } else {
-            self.instance_count = count;
-            self.outline_records = outline;
-            // TODO: under a shader pack, through its translucent entity
-            // program.
-            self.water_mask_records = if self.pack_binding.is_none() {
-                water_mask
-            } else {
-                Vec::new()
-            };
-            &mut self.instance_buffers[frame]
+        let buffer = match target {
+            DrawTarget::Shadow(_) => &mut self.shadow_instance_buffers[frame],
+            DrawTarget::Gui => &mut self.gui_instance_buffers[frame],
+            DrawTarget::Camera => {
+                self.instance_count = count;
+                self.outline_records = outline;
+                // TODO: under a shader pack, through its translucent entity
+                // program.
+                self.water_mask_records = if self.pack_binding.is_none() {
+                    water_mask
+                } else {
+                    Vec::new()
+                };
+                &mut self.instance_buffers[frame]
+            }
         };
         buffer.write(bytes);
         let buffer = buffer.handle();
+        let camera = if target == DrawTarget::Gui {
+            self.gui_camera_sets[frame]
+        } else {
+            self.camera_sets[frame]
+        };
 
         let pack_pipeline = self.pack_binding.map(|pack| pack.pipeline);
         for (layer, pipeline, records) in [
@@ -3440,12 +3727,12 @@ impl EntityRenderer {
             (Some(PackLayer::Swirl), self.swirl_pipeline, swirl),
         ] {
             match layer {
-                Some(layer) if pack_pipeline.is_some() && shadow.is_none() => {
+                Some(layer) if pack_pipeline.is_some() && target == DrawTarget::Camera => {
                     self.pack_layers[layer as usize].extend(records);
                 }
                 _ => {
                     let pipeline = pack_pipeline.unwrap_or(pipeline);
-                    self.record_pass(pass, frame, buffer, pipeline, &records, count);
+                    self.record_pass(pass, camera, buffer, pipeline, &records, count);
                 }
             }
         }
@@ -3458,7 +3745,7 @@ impl EntityRenderer {
         let buffer = self.instance_buffers[frame].handle();
         self.record_pass(
             pass,
-            frame,
+            self.camera_sets[frame],
             buffer,
             self.water_mask_pipeline,
             &self.water_mask_records,
@@ -3490,7 +3777,14 @@ impl EntityRenderer {
         };
         let buffer = self.instance_buffers[frame].handle();
         let records = std::mem::take(&mut self.pack_layers[layer as usize]);
-        self.record_pass(pass, frame, buffer, pipeline, &records, self.instance_count);
+        self.record_pass(
+            pass,
+            self.camera_sets[frame],
+            buffer,
+            pipeline,
+            &records,
+            self.instance_count,
+        );
     }
 
     /// Whether the last `draw` left any glowing outline to draw.
@@ -3504,14 +3798,21 @@ impl EntityRenderer {
     pub fn draw_outlines(&self, pass: &mut rhi::backend::RenderPassEncoder, frame: usize) {
         let buffer = self.instance_buffers[frame].handle();
         for (pipeline, records) in self.outline_pipelines.iter().zip(&self.outline_records) {
-            self.record_pass(pass, frame, buffer, *pipeline, records, self.instance_count);
+            self.record_pass(
+                pass,
+                self.camera_sets[frame],
+                buffer,
+                *pipeline,
+                records,
+                self.instance_count,
+            );
         }
     }
 
     fn record_pass(
         &self,
         pass: &mut rhi::backend::RenderPassEncoder,
-        frame: usize,
+        camera: rhi::backend::BindGroup,
         instances: rhi::backend::BufferHandle,
         pipeline: rhi::backend::RenderPipeline,
         records: &[DrawRecord],
@@ -3536,10 +3837,7 @@ impl EntityRenderer {
                         pass.set_bind_groups(0, &pack.sets);
                         pass.set_bind_group(3, r.texture_set);
                     }
-                    None => pass.set_bind_groups(
-                        0,
-                        &[self.camera_sets[frame], r.texture_set, self.lightmap_set],
-                    ),
+                    None => pass.set_bind_groups(0, &[camera, r.texture_set, self.lightmap_set]),
                 }
                 pass.set_vertex_buffer(0, r.vertex_buffer);
                 last_vb = r.vertex_buffer;
@@ -3591,6 +3889,9 @@ impl EntityRenderer {
         util::destroy_buffers(device, &mut self.camera_buffers);
         util::destroy_buffers(device, &mut self.instance_buffers);
         util::destroy_buffers(device, &mut self.shadow_instance_buffers);
+        util::destroy_buffers(device, &mut self.gui_camera_buffers);
+        util::destroy_buffers(device, &mut self.gui_instance_buffers);
+        util::destroy_bind_groups(device, self.gui_camera_sets.drain(..));
 
         for mesh in self
             .armor_meshes
@@ -3603,6 +3904,7 @@ impl EntityRenderer {
             .chain(self.armor_meshes.llama_decor.iter_mut())
             .chain([&mut self.armor_meshes.baby_llama_decor])
             .chain(self.armor_meshes.happy_ghast_harness.iter_mut())
+            .chain(self.armor_meshes.elytra.iter_mut())
         {
             std::mem::take(&mut mesh.vertex_buffer).destroy(device);
         }
@@ -3893,7 +4195,7 @@ fn collect_overlays<'a>(
         // The body layer flashes red with the entity (vanilla passes the hurt
         // overlay coords); the emissive eyes/swirl layers never do.
         let overlay_color = if kind == OverlayKind::BodyTranslucent {
-            hurt_color(v.info)
+            overlay_color(v.info, 0.0)
         } else {
             NO_OVERLAY
         };
@@ -3923,12 +4225,23 @@ fn swirl_offset(kind: EntityKind, t: f32) -> [f32; 2] {
     [x % 1.0, t * 0.01 % 1.0]
 }
 
-fn hurt_color(info: &EntityRenderInfo) -> [f32; 4] {
+/// `LivingEntityRenderer.getOverlayCoords` read from `OverlayTexture`: the
+/// hurt row's red, else the white row at `white_overlay_progress`, which only
+/// the base model passes; its layers pass 0.
+fn overlay_color(info: &EntityRenderInfo, white_overlay_progress: f32) -> [f32; 4] {
     if info.has_red_overlay {
         HURT_OVERLAY
     } else {
-        NO_OVERLAY
+        white_overlay(white_overlay_progress)
     }
+}
+
+/// `OverlayTexture`'s white row at `u(progress)`: how much of the base colour
+/// survives the white.
+pub(crate) fn white_overlay(progress: f32) -> [f32; 4] {
+    let u = (progress * 15.0) as i32;
+    let survives = ((1.0 - u as f32 / 15.0 * 0.75) * 255.0) as i32;
+    [1.0, 1.0, 1.0, survives as f32 / 255.0]
 }
 
 const ANIM_MARGIN: f32 = 0.5;
@@ -3939,27 +4252,7 @@ const PLAYER_MODEL_SCALE: f32 = 0.9375;
 /// spectator's camera on the entity it spectates.
 pub(crate) fn standing_eye_height(kind: EntityKind, is_baby: bool) -> f32 {
     match kind {
-        EntityKind::Villager if is_baby => 0.63,
-        // Explicit `BABY_DIMENSIONS` eye heights.
-        EntityKind::Fox | EntityKind::PolarBear if is_baby => 0.34375,
-        EntityKind::Panda if is_baby => 0.28125,
-        EntityKind::Armadillo if is_baby => 0.21875,
-        EntityKind::Goat if is_baby => 0.59375,
-        EntityKind::HappyGhast if is_baby => 0.46875,
-        EntityKind::Axolotl | EntityKind::Dolphin if is_baby => 0.09375,
-        EntityKind::Mooshroom if is_baby => 0.69,
-        EntityKind::ArmorStand if is_baby => 0.9875,
-        // Explicit `eyeHeight`s, halved; the 0.85 ratio would miss them.
-        EntityKind::Sniffer
-        | EntityKind::Bee
-        | EntityKind::Parrot
-        | EntityKind::Llama
-        | EntityKind::TraderLlama
-            if is_baby =>
-        {
-            dimensions::EntityDimensions::eye_height(kind) * 0.5
-        }
-        _ if is_baby => entity_bounds(kind, is_baby).1 * dimensions::DEFAULT_EYE_HEIGHT_RATIO,
+        _ if is_baby => dimensions::EntityDimensions::baby_eye_height(kind),
         _ => dimensions::EntityDimensions::eye_height(kind),
     }
 }
@@ -3967,21 +4260,6 @@ pub(crate) fn standing_eye_height(kind: EntityKind, is_baby: bool) -> f32 {
 /// Vanilla (width, height) hitbox per supported mob, scaled for babies; used to
 /// build the cull bounding sphere.
 pub(crate) fn entity_bounds(kind: EntityKind, is_baby: bool) -> (f32, f32) {
-    // Vanilla babies declare explicit BABY_DIMENSIONS rather than a scale;
-    // list kinds whose constant isn't the half-scale the fallback below
-    // assumes. Every new baby mob must be checked against its class.
-    if is_baby {
-        match kind {
-            EntityKind::Chicken => return (0.3, 0.4),
-            EntityKind::Rabbit => return (0.24, 0.4),
-            EntityKind::Zombie
-            | EntityKind::Husk
-            | EntityKind::Drowned
-            | EntityKind::ZombieVillager
-            | EntityKind::Villager => return (0.49, 0.98),
-            _ => {}
-        }
-    }
     let (w, h) = match kind {
         EntityKind::Pig => (0.9, 0.9),
         EntityKind::Cow => (0.9, 1.4),
@@ -4001,20 +4279,11 @@ pub(crate) fn entity_bounds(kind: EntityKind, is_baby: bool) -> (f32, f32) {
         EntityKind::Wolf => (0.6, 0.85),
         EntityKind::Cat | EntityKind::Ocelot => (0.6, 0.7),
         EntityKind::Rabbit => (0.49, 0.6),
-        // Horse babies scale 0.7 since 26.1 (`Horse.BABY_DIMENSIONS`; 1.21.x
-        // halved, harmless for the cull sphere); donkey/mule babies are the
-        // generic half scale.
-        EntityKind::Horse | EntityKind::SkeletonHorse | EntityKind::ZombieHorse if is_baby => {
-            return (1.3964844 * 0.7, 1.6 * 0.7);
-        }
         EntityKind::Horse
         | EntityKind::Mule
         | EntityKind::SkeletonHorse
         | EntityKind::ZombieHorse => (1.3964844, 1.6),
         EntityKind::Donkey => (1.3964844, 1.5),
-        // Baby squid dimensions are an explicit 0.5x0.5 in vanilla, not the
-        // generic half scale.
-        EntityKind::Squid | EntityKind::GlowSquid if is_baby => return (0.5, 0.5),
         EntityKind::Squid | EntityKind::GlowSquid => (0.8, 0.8),
         EntityKind::Bat => (0.5, 0.9),
         EntityKind::Sniffer => (1.9, 1.75),
@@ -4031,7 +4300,8 @@ pub(crate) fn entity_bounds(kind: EntityKind, is_baby: bool) -> (f32, f32) {
         }
     };
     if is_baby {
-        crate::entity::baby_dimensions(kind, w, h)
+        let baby = dimensions::EntityDimensions::scalable(w, h).baby(kind);
+        (baby.width, baby.height)
     } else {
         (w, h)
     }
@@ -4553,7 +4823,27 @@ mod tests {
 
     use pomme_registry::builtin::EntityKind;
 
-    use super::{EntityRenderInfo, EntityRenderer, PLAYER_MODEL_SCALE};
+    use super::{EntityRenderInfo, EntityRenderer, FallFlyingPose, PLAYER_MODEL_SCALE};
+
+    #[test]
+    fn the_overlay_reads_the_hurt_row_then_the_white_row() {
+        let info = |hurt| EntityRenderInfo {
+            has_red_overlay: hurt,
+            ..EntityRenderInfo::default()
+        };
+        // No white overlay leaves the base colour whole.
+        assert_eq!(
+            super::overlay_color(&info(false), 0.0),
+            [1.0, 1.0, 1.0, 1.0]
+        );
+        // `OverlayTexture`'s u 15: a quarter of the base colour survives.
+        assert_eq!(
+            super::overlay_color(&info(false), 1.0),
+            [1.0, 1.0, 1.0, 63.0 / 255.0]
+        );
+        // The hurt row is red whatever the white overlay's progress.
+        assert_eq!(super::overlay_color(&info(true), 1.0), super::HURT_OVERLAY);
+    }
 
     #[test]
     fn player_matrix_applies_vanilla_avatar_scale() {
@@ -4730,5 +5020,42 @@ mod tests {
     #[test]
     fn all_mob_meshes_bake() {
         super::mob_definitions();
+    }
+
+    #[test]
+    fn a_glide_ramps_in_over_ten_ticks() {
+        let pose = |ticks| {
+            FallFlyingPose::new(ticks, 0.0, (0.0, 0.0), glam::DVec3::ZERO, glam::DVec3::ZERO)
+        };
+        assert_eq!(pose(5).scale(), 0.25);
+        assert_eq!(pose(10).scale(), 1.0);
+        assert_eq!(pose(40).scale(), 1.0);
+    }
+
+    #[test]
+    fn a_glider_turns_from_its_look_to_its_motion() {
+        let south = glam::DVec3::new(0.0, -0.1, 1.0);
+        let east = glam::DVec3::new(1.0, -0.1, 0.0);
+        // Looking south (yaw 0): moving south is no turn, `Math.signum(0)`.
+        let along = FallFlyingPose::new(0, 0.0, (0.0, 0.0), south, south);
+        assert_eq!(along.y_rot, Some(0.0));
+        let across = FallFlyingPose::new(0, 0.0, (0.0, 0.0), east, east);
+        assert!((across.y_rot.unwrap() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        // Looking straight down there's no horizontal look to turn from.
+        assert_eq!(
+            FallFlyingPose::new(0, 0.0, (90.0, 0.0), south, south).y_rot,
+            None
+        );
+        // The motion eases from last tick's.
+        let halfway = FallFlyingPose::new(0, 0.5, (0.0, 0.0), south, east);
+        assert!((halfway.y_rot.unwrap() - std::f32::consts::FRAC_PI_4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_fast_glider_swings_its_limbs_slower() {
+        let pose = |v: glam::DVec3| FallFlyingPose::new(0, 0.0, (0.0, 0.0), v, v).speed_value;
+        assert_eq!(pose(glam::DVec3::new(0.0, 0.0, 0.3)), 1.0);
+        // (0.4 / 0.2) cubed.
+        assert_eq!(pose(glam::DVec3::new(0.0, 0.0, 0.4_f64.sqrt())), 8.0);
     }
 }

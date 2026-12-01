@@ -42,7 +42,7 @@ use pipelines::book_preview::BookPreviewPipeline;
 use pipelines::chunk::ChunkPipeline;
 use pipelines::clouds::CloudPipeline;
 use pipelines::entity_outline::EntityOutline;
-use pipelines::entity_renderer::{ArmorRenderInfo, EntityRenderInfo, EntityRenderer};
+use pipelines::entity_renderer::{ArmorRenderInfo, DrawTarget, EntityRenderInfo, EntityRenderer};
 use pipelines::entity_shadow::{EntityShadowPipeline, ShadowScene};
 use pipelines::hand::HandPipeline;
 use pipelines::lightmap::{Lightmap, LightmapInfo};
@@ -180,6 +180,33 @@ pub struct BookPreview {
     pub flip: f32,
 }
 
+/// An entity drawn in a GUI box (vanilla `GuiGraphicsExtractor.entity`).
+pub struct EntityPreview {
+    /// The box, `[x, y, w, h]` in framebuffer pixels, the entity clipped to
+    /// it.
+    pub rect: [f32; 4],
+    /// The entity, posed in the box by its `gui_pose`.
+    pub info: EntityRenderInfo,
+}
+
+/// An [`EntityPreview`] with its held items resolved: each one's item, arm
+/// (right first) and hand transform in the box's space.
+struct EntityPreviewDraw {
+    preview: EntityPreview,
+    hands: Vec<(pipelines::held_item::HeldItemInfo, bool, glam::Mat4)>,
+}
+
+/// `PictureInPictureRenderer`'s orthographic box over the whole framebuffer:
+/// pixels with y down, z from -1000 to 1000 toward the viewer.
+fn gui_view_proj(sw: f32, sh: f32) -> glam::Mat4 {
+    glam::Mat4::from_cols(
+        glam::Vec4::new(2.0 / sw, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 2.0 / sh, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, -1.0 / 2000.0, 0.0),
+        glam::Vec4::new(-1.0, -1.0, 0.5, 1.0),
+    )
+}
+
 /// A GUI preview box's `[x, y, w, h]` clamped to the swapchain, as the scissor
 /// rect its 3D content draws within; None when fully off screen.
 fn preview_box_rect(rect: [f32; 4], extent: rhi::Extent) -> Option<rhi::Rect> {
@@ -234,6 +261,7 @@ enum RenderMode<'a> {
         distant_terrain: u32,
         player_preview: Option<PlayerPreview>,
         book_preview: Option<BookPreview>,
+        entity_preview: Option<EntityPreviewDraw>,
         eyes_in_water: bool,
     },
     MainMenu {
@@ -531,6 +559,7 @@ impl Renderer {
             &ctx.device,
             swapchain_state.targets(),
             resources,
+            &atlas,
             &lightmap,
         );
 
@@ -893,6 +922,8 @@ impl Renderer {
     ) -> bool {
         use pipelines::entity_renderer::PackLayer;
         use pipelines::shaderpack::{PackFrame, PackGeometry, PackRenderer};
+
+        use crate::shaderpack::programs::Stage;
         let RenderMode::World {
             sky,
             moving_blocks,
@@ -993,9 +1024,9 @@ impl Renderer {
         let terrain = |pack: &mut PackRenderer, geometry, view| {
             if let Some((pass, _)) = pack.begin_geometry(device, encoder, frame, geometry) {
                 pass.set_bind_group(3, pack.atlas_group);
-                for (layer, cutout) in [(Layer::Solid, false), (Layer::Cutout, true)] {
+                for layer in [Layer::Solid, Layer::Cutout] {
                     chunks.draw_indirect(&pass, frame, layer, view);
-                    moving_blocks.draw(&pass, frame, cutout);
+                    moving_blocks.draw(&pass, frame, layer);
                 }
                 pack.end_geometry(encoder, pass, geometry);
             }
@@ -1003,7 +1034,8 @@ impl Renderer {
         let water = |pack: &mut PackRenderer, geometry, view| {
             if let Some((pass, _)) = pack.begin_geometry(device, encoder, frame, geometry) {
                 pass.set_bind_group(3, pack.atlas_group);
-                chunks.draw_indirect(&pass, frame, Layer::Water, view);
+                chunks.draw_indirect(&pass, frame, Layer::Translucent, view);
+                moving_blocks.draw(&pass, frame, Layer::Translucent);
                 pack.end_geometry(encoder, pass, geometry);
             }
         };
@@ -1066,12 +1098,13 @@ impl Renderer {
         // TODO: `shadowDistanceRenderMul` and `entityShadowDistanceMul`.
         if let Some(planes) = shadow_planes {
             terrain(&mut pack, PackGeometry::ShadowTerrain, View::Shadow);
-            let casters = Some(pack.shadow_casters);
+            let casters = DrawTarget::Shadow(pack.shadow_casters);
             draw_entities(&mut pack, PackGeometry::ShadowEntities, &planes, casters);
             draw_block_entities(&mut pack, PackGeometry::ShadowBlockEntities);
             pack.copy_opaque_depth(encoder, true);
             water(&mut pack, PackGeometry::ShadowWater, View::Shadow);
         }
+        pack.run_full_screen(device, encoder, frame, Stage::Prepare);
         // Drawn underwater too, as Iris does; the pack fogs it.
         // TODO: skipped in lava and powder snow, or under an effect that
         // blocks the sky (`LevelRenderer.addSkyPass`).
@@ -1089,7 +1122,12 @@ impl Renderer {
 
         let frustum = self.camera.frustum_planes();
         terrain(&mut pack, PackGeometry::Terrain, View::Camera);
-        draw_entities(&mut pack, PackGeometry::Entities, &frustum, None);
+        draw_entities(
+            &mut pack,
+            PackGeometry::Entities,
+            &frustum,
+            DrawTarget::Camera,
+        );
         draw_block_entities(&mut pack, PackGeometry::BlockEntities);
         // TODO: `separateEntityDraws`, which draws these after translucent
         // terrain instead.
@@ -1108,12 +1146,12 @@ impl Renderer {
         }
         draw_particles(&mut pack, false);
         pack.copy_opaque_depth(encoder, false);
-        pack.run_full_screen(device, encoder, frame, true);
+        pack.run_full_screen(device, encoder, frame, Stage::Deferred);
         water(&mut pack, PackGeometry::Water, View::Camera);
         draw_particles(&mut pack, true);
-        pack.run_full_screen(device, encoder, frame, false);
+        pack.run_full_screen(device, encoder, frame, Stage::Composite);
         // TODO: weather, clouds, dropped items, thrown items, item frames,
-        // paintings, XP orbs, the block-break
+        // paintings, XP orbs, a burning entity's flames, the block-break
         // overlay and entity shadows through their `gbuffers_*` programs; the
         // block outline and chunk borders over the pack's depth; name tags
         // and sign text through `gbuffers_entities_translucent` (Iris's `TEXT` and
@@ -1765,13 +1803,15 @@ impl Renderer {
         distant_terrain: u32,
         player_preview: Option<PlayerPreview>,
         book_preview: Option<BookPreview>,
+        entity_preview: Option<EntityPreview>,
         eyes_in_water: bool,
     ) -> Result<(), RendererError> {
         // Refresh the far plane before this frame's view/projection and fog.
         self.camera.set_render_distance(render_distance);
         let held_items = held_items
             .map(|held| held.map(|(name, stack)| self.held_item(name, &stack, player_team_color)));
-        let item_entities = &*self.with_mob_held_items(item_entities, entities);
+        let item_entities = &*self.with_mob_layers(block_render, item_entities, entities);
+        let entity_preview = entity_preview.map(|preview| self.with_preview_hands(preview));
         sky.fog_color = fog::fog_color(&sky, self.camera.forward(), render_distance);
         // Vanilla clears to the fog colour, which shows below the sky disc's
         // rim; underwater, the water fog colour.
@@ -1814,9 +1854,28 @@ impl Renderer {
                 distant_terrain,
                 player_preview,
                 book_preview,
+                entity_preview,
                 eyes_in_water,
             },
         )
+    }
+
+    /// `preview` with the items its entity holds (`ItemInHandLayer`), posed
+    /// in the box.
+    fn with_preview_hands(&mut self, preview: EntityPreview) -> EntityPreviewDraw {
+        let poses = self
+            .entity_renderer
+            .hand_poses(&preview.info, glam::DVec3::ZERO);
+        let hands = poses
+            .into_iter()
+            .flat_map(|poses| poses.into_iter().zip(preview.info.held_items.iter()))
+            .enumerate()
+            .filter_map(|(arm, (hand, held))| {
+                let (name, stack) = held.as_ref()?;
+                Some((self.held_item(name.clone(), stack, None), arm == 0, hand))
+            })
+            .collect();
+        EntityPreviewDraw { preview, hands }
     }
 
     pub fn render_menu(
@@ -1901,6 +1960,8 @@ impl Renderer {
             .rebind_atlas(&self.ctx.device, &self.atlas);
         self.held_item_pipeline.reload_display(&model_inputs);
         self.particle_pipeline
+            .rebind_atlas(&self.ctx.device, &self.atlas);
+        self.custom_geometry_pipeline
             .rebind_atlas(&self.ctx.device, &self.atlas);
         // The pack binds the old atlas; it rebuilds on the next frame.
         if let Some((_, pack)) = &mut self.shader_pack
@@ -2160,15 +2221,30 @@ impl Renderer {
     }
 
     /// `item_entities` plus the items `entities` hold (vanilla
-    /// `ItemInHandLayer`), which draw with them.
+    /// `ItemInHandLayer`) and their block layers, which draw with them.
     // TODO: the holder's team colour for `team` tints.
-    fn with_mob_held_items<'a>(
+    fn with_mob_layers<'a>(
         &mut self,
+        block_render: BlockRenderView<'_>,
         item_entities: &'a [pipelines::item_entity::ItemRenderInfo],
         entities: &[EntityRenderInfo],
     ) -> std::borrow::Cow<'a, [pipelines::item_entity::ItemRenderInfo]> {
         let anchor = self.camera_anchor();
         let mut items = std::borrow::Cow::Borrowed(item_entities);
+        for info in entities {
+            let Some(block) = info
+                .layer_block
+                .and_then(|state| self.block_model(block_render, state))
+            else {
+                continue;
+            };
+            let (poses, overlay) = self.entity_renderer.block_layer_poses(info, anchor);
+            for pose in poses {
+                items
+                    .to_mut()
+                    .push(block.submit(pose, info.light, overlay, info.outline_color));
+            }
+        }
         let holders = entities
             .iter()
             .filter(|info| info.held_items.iter().any(Option::is_some));
@@ -2190,6 +2266,7 @@ impl Renderer {
                     tints: item.item_tints.into(),
                     model_matrix: hands[arm] * display.to_matrix(),
                     light: info.light,
+                    overlay: pipelines::entity_renderer::NO_OVERLAY,
                 });
             }
         }
@@ -2233,6 +2310,50 @@ impl Renderer {
     /// Local item-mesh classification and bounds used by dropped-item layout.
     pub fn item_mesh_info(&self, name: &str) -> Option<pipelines::item_entity::ItemMeshInfo> {
         self.item_entity_pipeline.mesh_info(name)
+    }
+
+    /// `BlockModelResolver.update`: `state`'s model as an entity draws it,
+    /// picked as from seed 42; `None` for a state without one.
+    pub fn block_model(
+        &mut self,
+        view: BlockRenderView<'_>,
+        state: pomme_block::BlockState,
+    ) -> Option<pipelines::item_entity::BlockModel> {
+        let table = view.block_state_table();
+        let mesh: Arc<str> = format!("block_state/{}/{}", table.version(), state.id()).into();
+        let seed = crate::world::block::render_assets::ModelSeed::Fixed(42);
+        let quads = view.model_quads(state, seed)?;
+        self.item_entity_pipeline.ensure_quads_mesh(
+            &self.ctx.device,
+            &mesh,
+            quads.iter().copied(),
+            &self.atlas.uv_map,
+        );
+        let tints = view.display_tints(state, &quads).into();
+        let data = table.block_state_data(state);
+        let emitted = if data.render().emissive_rendering {
+            LightLevels::FULL_BRIGHT
+        } else {
+            LightLevels::new(0, data.light_props().emission)
+        };
+        Some(pipelines::item_entity::BlockModel {
+            mesh,
+            emitted,
+            tints,
+        })
+    }
+
+    /// `BlockModelResolver.updateForItemFrame`: the frame's model, from its
+    /// fake block state's `map=false` variant.
+    // TODO: `map=true` once the client keeps maps.
+    pub fn item_frame_model(&mut self, glow: bool) -> pipelines::item_entity::BlockModel {
+        let mesh = crate::world::block::model::item_frame_model_key(glow);
+        self.ensure_item_mesh(mesh);
+        pipelines::item_entity::BlockModel {
+            mesh: mesh.into(),
+            emitted: LightLevels::new(0, 0),
+            tints: Arc::from([]),
+        }
     }
 
     pub fn ensure_item_mesh(&mut self, name: &str) -> pipelines::item_entity::ItemMeshInfo {
@@ -2642,6 +2763,7 @@ impl Renderer {
                 distant_terrain,
                 player_preview,
                 book_preview,
+                entity_preview,
                 eyes_in_water,
             } => {
                 let cull_ms = if pack_drawn {
@@ -2679,11 +2801,11 @@ impl Renderer {
                         self.chunk_pipeline.bind(&mut pass, frame, false);
                         self.chunk_buffers
                             .draw_indirect(&pass, frame, Layer::Solid, View::Camera);
-                        self.moving_block_buffers.draw(&pass, frame, false);
+                        self.moving_block_buffers.draw(&pass, frame, Layer::Solid);
                         self.chunk_pipeline.bind(&mut pass, frame, true);
                         self.chunk_buffers
                             .draw_indirect(&pass, frame, Layer::Cutout, View::Camera);
-                        self.moving_block_buffers.draw(&pass, frame, true);
+                        self.moving_block_buffers.draw(&pass, frame, Layer::Cutout);
                     }
                     let cull_ms = t_cull.elapsed().as_secs_f32() * 1000.0;
                     self.gpu_stamp(&encoder, frame, "terrain");
@@ -2759,7 +2881,7 @@ impl Renderer {
                         anchor,
                         eye,
                         ent_cull_dist,
-                        None,
+                        DrawTarget::Camera,
                     );
 
                     self.block_entity_pipeline.draw(
@@ -2798,15 +2920,23 @@ impl Renderer {
 
                     self.entity_renderer.draw_water_masks(&mut pass, frame);
 
-                    // Translucent water draws after opaque terrain and entities so it
-                    // blends over them; depth-tested (occluded by geometry in front)
-                    // but doesn't write depth.
+                    // Translucent terrain draws after opaque terrain and entities
+                    // so it blends over them; depth-tested (occluded by geometry
+                    // in front) but doesn't write depth.
+                    // TODO: vanilla writes depth here and sorts its translucent
+                    // quads back to front.
                     if vanilla_terrain {
-                        self.chunk_pipeline.bind_water(&mut pass, frame);
-                        self.chunk_buffers
-                            .draw_indirect(&pass, frame, Layer::Water, View::Camera);
+                        self.chunk_pipeline.bind_translucent(&mut pass, frame);
+                        self.chunk_buffers.draw_indirect(
+                            &pass,
+                            frame,
+                            Layer::Translucent,
+                            View::Camera,
+                        );
+                        self.moving_block_buffers
+                            .draw(&pass, frame, Layer::Translucent);
                     }
-                    self.gpu_stamp(&encoder, frame, "water");
+                    self.gpu_stamp(&encoder, frame, "translucent");
 
                     // Clouds draw after opaque world geometry (so terrain occludes
                     // them) and before weather, depth-tested against the scene.
@@ -3020,6 +3150,44 @@ impl Renderer {
                     pass.set_scissor_rect(scissor);
                 }
 
+                if let Some(draw) = entity_preview
+                    && let Some(rect) = preview_box_rect(draw.preview.rect, self.swapchain.extent)
+                {
+                    pass.clear_depth(rect);
+                    pass.set_scissor_rect(rect);
+                    let view_proj = gui_view_proj(sw, sh);
+                    self.entity_renderer.draw_in_gui(
+                        &mut pass,
+                        frame,
+                        &draw.preview.info,
+                        view_proj,
+                    );
+                    let hands: Vec<_> = draw
+                        .hands
+                        .iter()
+                        .map(|(item, right_arm, hand)| PreviewHand {
+                            item,
+                            right_arm: *right_arm,
+                            in_use: false,
+                            hand: *hand,
+                        })
+                        .collect();
+                    if !hands.is_empty() {
+                        // Already in the box's view space, where its items
+                        // are lit.
+                        self.held_item_pipeline.draw_preview(
+                            &self.ctx.device,
+                            &mut pass,
+                            frame,
+                            view_proj,
+                            glam::Mat3::IDENTITY,
+                            &hands,
+                            &self.item_entity_pipeline,
+                        );
+                    }
+                    pass.set_scissor_rect(scissor);
+                }
+
                 self.menu_pipeline.draw_from(
                     &self.ctx.device,
                     &mut pass,
@@ -3206,4 +3374,18 @@ impl Drop for Renderer {
 /// render-distance cap just trims anything stray.
 fn entity_cull_distance(render_distance: u32) -> f32 {
     (render_distance * 16) as f32 + 16.0
+}
+
+#[cfg(test)]
+mod gui_view_proj_tests {
+    #[test]
+    fn the_gui_box_maps_pixels_to_clip_space_with_the_viewer_nearest() {
+        let view_proj = super::gui_view_proj(800.0, 600.0);
+        let clip = |x, y, z| view_proj.project_point3(glam::Vec3::new(x, y, z));
+        assert_eq!(clip(0.0, 0.0, 0.0), glam::Vec3::new(-1.0, -1.0, 0.5));
+        assert_eq!(clip(800.0, 600.0, 0.0), glam::Vec3::new(1.0, 1.0, 0.5));
+        // Toward the viewer (+z) is nearer: a smaller depth.
+        assert_eq!(clip(400.0, 300.0, 1000.0).z, 0.0);
+        assert_eq!(clip(400.0, 300.0, -1000.0).z, 1.0);
+    }
 }

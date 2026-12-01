@@ -27,6 +27,7 @@ use crate::player::LocalPlayer;
 use crate::player::interaction::{
     HANDS, HitResult, InteractionHand, InteractionState, send_use_swing,
 };
+use crate::player::inventory::held_stack;
 use crate::player::menu_click::{BundleClick, ContainerKind};
 use crate::player::tab_list::TabList;
 use crate::position::{BlockPos, ChunkPos};
@@ -40,8 +41,8 @@ use crate::renderer::distant::gpu::View as DistantView;
 use crate::renderer::entity_model::{lerp, triangle_wave};
 use crate::renderer::pipelines::block_entity;
 use crate::renderer::pipelines::entity_renderer::{
-    EntityRenderInfo, MAX_OVERLAYS, PackShadow, WHITE_TINT, armor_render_infos, dye_color_tint,
-    jeb_sheep_tint, standing_eye_height, wool_color_tint,
+    EntityRenderInfo, FallFlyingPose, MAX_OVERLAYS, NO_OVERLAY, PackShadow, WHITE_TINT,
+    armor_render_infos, dye_color_tint, jeb_sheep_tint, standing_eye_height, wool_color_tint,
 };
 use crate::renderer::pipelines::entity_shadow::{ShadowCaster, ShadowScene};
 use crate::renderer::pipelines::lightmap::LightmapInfo;
@@ -109,6 +110,7 @@ pub enum ContainerScreen {
     Dispenser,
     BrewingStand,
     Crafter,
+    Smithing,
 }
 
 impl ContainerScreen {
@@ -126,6 +128,7 @@ impl ContainerScreen {
             Self::Dispenser => ContainerKind::Dispenser,
             Self::BrewingStand => ContainerKind::BrewingStand(None),
             Self::Crafter => ContainerKind::Crafter { disabled: 0 },
+            Self::Smithing => ContainerKind::Smithing(None),
         }
     }
 }
@@ -149,6 +152,8 @@ pub struct OpenContainer {
     pub anvil: Option<crate::ui::anvil::AnvilState>,
     /// The book animation's state; Some only for the enchantment screen.
     pub enchant: Option<crate::ui::enchantment::EnchantState>,
+    /// The cycling slot icons; Some only for the smithing screen.
+    pub smithing: Option<crate::ui::smithing::SmithingState>,
     /// This menu's latest server state id, echoed in container clicks.
     pub state_id: u32,
 }
@@ -169,6 +174,7 @@ impl OpenContainer {
                 disabled: crate::ui::crafter::disabled_slots(&self.data),
             },
             ContainerScreen::BrewingStand => ContainerKind::BrewingStand(Some(recipes)),
+            ContainerScreen::Smithing => ContainerKind::Smithing(Some(recipes)),
             screen => screen.click_kind(),
         }
     }
@@ -193,6 +199,8 @@ pub struct GameState {
     pub entity_kinds: HashMap<i32, EntityKind>,
     /// Entity ids whose shared `DATA_SILENT` flag is currently true.
     pub silent_entities: HashSet<i32>,
+    /// The local player's playing `ElytraOnPlayerSoundInstance`s.
+    pub elytra_winds: Vec<crate::audio::elytra_wind::ElytraWind>,
     pub position_set: bool,
     /// Vanilla `ClientPacketListener.levelLoadTracker`: present from login or
     /// respawn until the level is ready and `player_loaded` has been sent.
@@ -568,6 +576,7 @@ impl GameState {
             entity_positions: HashMap::new(),
             entity_kinds: HashMap::new(),
             silent_entities: HashSet::new(),
+            elytra_winds: Vec::new(),
             position_set: false,
             level_load: None,
             client_loaded: false,
@@ -3170,6 +3179,8 @@ fn run_ticks(
         game.block_entity_anim.tick();
         crate::app::core::tick_moving_pistons(game);
         crate::app::core::play_movement_sounds(&core.audio, game);
+        core.audio.tick_in_game();
+        crate::app::core::tick_elytra_winds(&core.audio, game);
         game.title.tick();
         tick_tool_highlight(core, game);
         // LocalPlayer.handlePortalTransitionEffect belongs to aiStep, which is
@@ -3209,6 +3220,11 @@ fn run_ticks(
             // Vanilla `EnchantmentScreen.containerTick` keeps the XP bar
             // prioritized while the screen is open.
             game.xp_display_start_tick = game.tick_count as i64;
+        }
+        if let Some(c) = &mut game.open_container
+            && let Some(state) = &mut c.smithing
+        {
+            state.tick(&c.slots);
         }
         AppCore::send_client_tick_end(connection);
     }
@@ -3445,10 +3461,7 @@ pub fn update_game(
     // as game keys (vanilla suppresses KeyMappings while any screen is open).
     core.input.text_capture = game.wants_text_input() || game.chat.is_open();
     let screen_open = game.paused || game.gui_open() || game.death_screen_open;
-    if screen_open && !core.input.menu_capture {
-        core.input.screen_opened();
-    }
-    core.input.menu_capture = screen_open;
+    core.input.set_menu_capture(screen_open);
     core.input.controls = core.menu.controls;
     core.input
         .set_screen_open(screen_open || core.input.text_capture);
@@ -4255,6 +4268,7 @@ pub fn update_game(
 
     let mut player_preview = None;
     let mut book_preview = None;
+    let mut entity_preview = None;
     let mut screen_pointer = false;
     if (game.inventory_open || game.open_container.is_some()) && !dialog_open {
         let cursor = core.input.cursor_pos();
@@ -4532,6 +4546,31 @@ pub fn update_game(
                     gs,
                     &|t, s| gfx.renderer.menu_text_width(t, s),
                 ),
+                ContainerScreen::Smithing => {
+                    let result = crate::ui::smithing::build_smithing(
+                        &mut elements,
+                        sw,
+                        sh,
+                        core.input.cursor_pos(),
+                        &input,
+                        container.click_kind(&game.recipe_book),
+                        &container.slots,
+                        &container.data,
+                        &container.title,
+                        container
+                            .smithing
+                            .as_ref()
+                            .expect("smithing screen has state"),
+                        partial_tick,
+                        &game.cursor_item,
+                        &mut game.inv_drag,
+                        &mut game.inv_last_click,
+                        gs,
+                        &|t, s| gfx.renderer.menu_text_width(t, s),
+                    );
+                    entity_preview = Some(result.armor_stand);
+                    result.container
+                }
                 ContainerScreen::Enchantment => {
                     let result = crate::ui::enchantment::build_enchantment(
                         &mut elements,
@@ -5003,6 +5042,12 @@ pub fn update_game(
                 let (radius, strength) = crate::entity::shadow::of_living(e);
 
                 let name = || e.scoreboard_name(&game.tab_list);
+                let head_y_rot_deg =
+                    lerp_angle(e.prev_head_y_rot_deg, e.head_y_rot_deg, partial_tick);
+                let x_rot_deg = e
+                    .prev_look_dir
+                    .x_rot_deg()
+                    .lerp(e.look_dir.x_rot_deg(), partial_tick);
                 EntityRenderInfo {
                     position: interp_pos + extras.render_offset,
                     outline_color: outline(
@@ -5025,17 +5070,8 @@ pub fn update_game(
                         e.is_on_fire,
                         e.dark_ticks,
                     ),
-                    head_y_rot_deg: lerp_angle(
-                        e.prev_head_y_rot_deg,
-                        e.head_y_rot_deg,
-                        partial_tick,
-                    ),
-                    head_x_rot_deg: sleeping_head_pitch_deg(
-                        is_sleeping,
-                        e.prev_look_dir
-                            .x_rot_deg()
-                            .lerp(e.look_dir.x_rot_deg(), partial_tick),
-                    ),
+                    head_y_rot_deg,
+                    head_x_rot_deg: sleeping_head_pitch_deg(is_sleeping, x_rot_deg),
                     body_y_rot_deg: extras.body_y_rot_deg.unwrap_or_else(|| {
                         lerp_angle(e.prev_body_y_rot_deg, e.body_y_rot_deg, partial_tick)
                     }),
@@ -5044,6 +5080,20 @@ pub fn update_game(
                     sleeping_eye_height: standing_eye_height(e.entity_type, e.is_baby),
                     is_baby: e.is_baby,
                     is_crouching: e.is_crouching,
+                    flame: (super::flame::displays_fire(e.entity_type, e.is_on_fire)
+                        && !game.tab_list.is_spectator(e))
+                    .then(|| crate::entity::living_entity_dimensions(e)),
+                    elytra_rot: e.elytra.rot(partial_tick),
+                    fall_flying: e.is_fall_flying.then(|| {
+                        // `LivingEntity.getViewYRot` looks along the head.
+                        FallFlyingPose::new(
+                            e.fall_fly_ticks,
+                            partial_tick,
+                            (x_rot_deg, head_y_rot_deg),
+                            e.prev_velocity,
+                            e.velocity,
+                        )
+                    }),
                     walk_anim_pos: e.walk_pos(partial_tick),
                     walk_anim_speed: e.walk_speed(partial_tick),
                     entity_kind: e.entity_type,
@@ -5110,6 +5160,9 @@ pub fn update_game(
                     golem_attack_ticks: extras.golem_attack_ticks,
                     golem_offer_flower_ticks: extras.golem_offer_flower_ticks,
                     body_transform: extras.body_transform,
+                    gui_pose: None,
+                    white_overlay_progress: extras.white_overlay_progress,
+                    layer_block: layer_block(e, game.block_registry.block_state_table()),
                     age_in_ticks: e.age_in_ticks as f32 + partial_tick,
                     attack_time: e.swing_progress(partial_tick),
                     // `EnderDragonRenderer.affectedByCulling`.
@@ -5166,6 +5219,22 @@ pub fn update_game(
             sleeping_eye_height: crate::player::STANDING_EYE_HEIGHT,
             is_passenger: game.riding_vehicle_id.is_some(),
             is_crouching: game.player.crouching && (!game.dead || game.player.death_time > 0),
+            elytra_rot: game.player.elytra.rot(partial_tick),
+            fall_flying: game.player.fall_flying.then(|| {
+                FallFlyingPose::new(
+                    game.player.fall_fly_ticks,
+                    partial_tick,
+                    (
+                        game.player
+                            .prev_look_dir
+                            .x_rot_deg()
+                            .lerp(game.player.look_dir.x_rot_deg(), partial_tick),
+                        interp_y_rot_deg,
+                    ),
+                    *game.player.prev_velocity,
+                    *game.player.velocity,
+                )
+            }),
             walk_anim_pos: game.player_walk_pos - game.player_walk_speed * (1.0 - partial_tick),
             walk_anim_speed: (game.player_prev_walk_speed
                 + (game.player_walk_speed - game.player_prev_walk_speed) * partial_tick)
@@ -5182,6 +5251,14 @@ pub fn update_game(
                 PackShadow::FirstPersonPlayer
             },
             light: player_light,
+            flame: (shown
+                && !spectating
+                && super::flame::displays_fire(EntityKind::Player, game.player.on_fire))
+            .then(|| {
+                let bounds = game.player.bounding_box();
+                let size = bounds.max - bounds.min;
+                crate::entity::dimensions::EntityDimensions::scalable(size.x as f32, size.y as f32)
+            }),
             armor: armor_render_infos(game.player.inventory.armor_slots()),
             has_red_overlay: has_red_overlay(game.player.hurt_time, game.player.death_time),
             death_time: render_death_time(game.player.death_time, partial_tick),
@@ -5248,9 +5325,11 @@ pub fn update_game(
         )
     };
 
-    let moving_block_renders =
+    let mut moving_block_renders =
         moving_block_renders(game, gfx.renderer.camera_render_position(), partial_tick);
 
+    let flames =
+        super::flame::Flames::new(gfx.renderer.uv_map(), gfx.renderer.camera_orientation());
     let non_living = if benchmark_running {
         super::non_living::NonLivingRenders::default()
     } else {
@@ -5261,6 +5340,9 @@ pub fn update_game(
             anchor: gfx.renderer.camera_anchor(),
             orientation: gfx.renderer.camera_orientation(),
             partial: partial_tick,
+            flames,
+            block_render: game.block_registry.render_view(),
+            mesh_dispatcher: &game.mesh_dispatcher,
             outline: &|glowing, uuid| {
                 outline(glowing, false, &|| {
                     scoreboard_name(&game.tab_list, uuid, None)
@@ -5271,7 +5353,16 @@ pub fn update_game(
     };
     entity_renders.extend(non_living.entities);
     item_renders.extend(non_living.items);
-    gfx.renderer.set_custom_geometry(non_living.quads);
+    moving_block_renders.extend(non_living.moving_blocks);
+    let mut custom_quads = non_living.quads;
+    let anchor = gfx.renderer.camera_anchor();
+    for info in &entity_renders {
+        if let Some(size) = info.flame {
+            let relative = (*info.position - anchor).as_vec3();
+            flames.push(&mut custom_quads, relative, size, info.light);
+        }
+    }
+    gfx.renderer.set_custom_geometry(custom_quads);
 
     let mut shadow_casters = if core.menu.entity_shadows && !benchmark_running {
         shadow_casters(
@@ -5366,6 +5457,29 @@ pub fn update_game(
                     return None;
                 }
                 let props = block_state_data.properties();
+                let banner = crate::world::block_entity::BannerBlock::of(id, props);
+                let banner_render = |banner: crate::world::block_entity::BannerBlock,
+                                     be: &crate::world::block_entity::StoredBlockEntity,
+                                     pos: BlockPos| {
+                    let layer = |asset_id, color| (asset_id, dye_color_tint(color));
+                    let patterns =
+                        crate::world::block_entity::banner_layers(&be.nbt, &game.registries)
+                            .into_iter()
+                            .map(|pattern| layer(pattern.asset_id, pattern.color));
+                    crate::renderer::pipelines::block_entity::BannerRender {
+                        phase: crate::world::block_entity::banner_phase(
+                            pos,
+                            game.sky_state.game_time as i64,
+                            partial_tick,
+                        ),
+                        layers: std::iter::once(layer(
+                            crate::renderer::pipelines::block_entity::BANNER_PATTERN_BASE.into(),
+                            banner.color,
+                        ))
+                        .chain(patterns)
+                        .collect(),
+                    }
+                };
                 let variant = block_entity::variant_for_block(be.kind, id, props);
                 let yaw = block_entity::yaw_for_block(be.kind, props);
                 let openness_at = |p: &BlockPos| {
@@ -5403,7 +5517,11 @@ pub fn update_game(
                         lid_open,
                         light,
                         placement: crate::world::block_entity::SignBlock::of(id, props)
-                            .map(|sign| (sign.model_index(), sign.body_transformation())),
+                            .map(|sign| (sign.model_index(), sign.body_transformation()))
+                            .or_else(|| {
+                                banner.map(|banner| (banner.model_index(), banner.transformation()))
+                            }),
+                        banner: banner.map(|banner| banner_render(banner, be, *pos)),
                     },
                 ))
             })
@@ -5636,6 +5754,7 @@ pub fn update_game(
         distant_terrain,
         player_preview,
         book_preview,
+        entity_preview,
         game.player.eyes_in_water,
     ) {
         tracing::error!("Render error: {e}");
@@ -5913,14 +6032,6 @@ mod dropped_item_tests {
 }
 
 /// A stack's item name and data, for drawing it in a hand; `None` when empty.
-fn held_stack(stack: &pomme_item::ItemStack) -> Option<(String, pomme_item::ItemStackData)> {
-    let pomme_item::ItemStack::Present(data) = stack else {
-        return None;
-    };
-    let name = crate::player::inventory::item_resource_name(data.kind);
-    (name != "air").then(|| (name, data.clone()))
-}
-
 pub(super) fn dropped_item_geometry(
     renderer: &Renderer,
     item_name: &str,
@@ -6000,6 +6111,7 @@ fn emit_item_copies(
             tints: tints.clone(),
             model_matrix: base * copy_offset * ground_transform,
             light,
+            overlay: NO_OVERLAY,
         });
     };
 
@@ -6053,9 +6165,13 @@ fn moving_block_renders(
         let mut mesh = |state, cell, base| {
             renders.push(crate::renderer::chunk::moving_blocks::MovingBlockRender {
                 origin,
-                mesh: game
-                    .mesh_dispatcher
-                    .mesh_moving_block(&game.chunk_store, state, cell, base),
+                mesh: game.mesh_dispatcher.mesh_moving_block(
+                    &game.chunk_store,
+                    state,
+                    cell,
+                    cell,
+                    base,
+                ),
             });
         };
         let progress = moving.progress(partial_tick);
@@ -6190,6 +6306,7 @@ struct EntityExtras {
     flap: f32,
     flap_speed: f32,
     body_transform: Option<glam::Mat4>,
+    white_overlay_progress: f32,
     render_offset: glam::DVec3,
     armor_stand: crate::renderer::entity_model::ArmorStandPose,
     nose_wobble_speed: f32,
@@ -6460,11 +6577,7 @@ fn entity_extras(
             hop_elapsed_secs: e.hop_anim_start.map(|s| anim_clock_secs(e, s, alpha)),
             ..Default::default()
         },
-        // Charged-creeper aura overlay (slot 0) only when powered.
-        EntityKind::Creeper if e.powered => EntityExtras {
-            overlay_tints: SLOT0_TINTS,
-            ..Default::default()
-        },
+        EntityKind::Creeper => creeper_extras(e, alpha),
         _ if crate::entity::is_boat(e.entity_type) => {
             let boat = &e.boat_sim;
             EntityExtras {
@@ -6812,6 +6925,54 @@ fn copper_golem_extras(e: &crate::entity::LivingEntity, alpha: f32) -> EntityExt
     }
 }
 
+/// The block a mob's block layer draws (`extractRenderState`): an
+/// enderman's carried block, a mooshroom's mushroom
+/// (`MushroomCow.Variant.getBlockState`), a snow golem's carved pumpkin.
+fn layer_block(
+    e: &crate::entity::LivingEntity,
+    table: crate::world::block::BlockStateTable,
+) -> Option<pomme_block::BlockState> {
+    match e.entity_type {
+        EntityKind::Enderman => e.carried_block.and_then(|id| table.try_state(id)),
+        EntityKind::Mooshroom => {
+            let mushroom = if e.variant == 1 {
+                "brown_mushroom"
+            } else {
+                "red_mushroom"
+            };
+            table.state_with(mushroom, &[])
+        }
+        EntityKind::SnowGolem if e.has_pumpkin => {
+            table.state_with("carved_pumpkin", &[("facing", "north")])
+        }
+        _ => None,
+    }
+}
+
+/// Vanilla `CreeperRenderer.scale` and `getWhiteOverlayProgress`: a lit
+/// creeper wobbles as it swells and flashes white, and a charged one wears
+/// its aura (slot 0).
+fn creeper_extras(e: &crate::entity::LivingEntity, alpha: f32) -> EntityExtras {
+    let swelling = e.creeper.swelling(alpha);
+    let wobble = 1.0 + crate::physics::movement::mth_sin(swelling * 100.0) * swelling * 0.01;
+    let g = swelling.clamp(0.0, 1.0);
+    let g = g * g * g * g;
+    let width = (1.0 + g * 0.4) * wobble;
+    let height = (1.0 + g * 0.1) / wobble;
+    EntityExtras {
+        overlay_tints: slot0_tints(e.powered),
+        body_transform: Some(glam::Mat4::from_scale(glam::Vec3::new(
+            width, height, width,
+        ))),
+        white_overlay_progress: if (swelling * 10.0) as i32 % 2 == 0 {
+            0.0
+        } else {
+            swelling.clamp(0.5, 1.0)
+        },
+        ..Default::default()
+    }
+}
+
 /// Vanilla `SulfurCubeRenderer.scale`: a carried block stops the squish and
 /// hides the inner cube, and a lit fuse swells it like primed TNT. A skull in
 /// the body or head slot only hides the inner cube.
@@ -6826,9 +6987,8 @@ fn sulfur_cube_extras(e: &crate::entity::LivingEntity, alpha: f32) -> EntityExtr
     } else {
         0.0
     };
-    // `TntRenderer.getSwellAmount`.
     let swell = if fuse > 0.0 && fuse < 10.0 {
-        1.0 + (1.0 - fuse / 10.0).clamp(0.0, 1.0).powi(4) * 0.3
+        1.0 + super::non_living::tnt_swell_amount(fuse)
     } else {
         1.0
     };
@@ -7519,5 +7679,9 @@ fn tick_non_living(game: &mut GameState, local_uuid: uuid::Uuid) -> Vec<i32> {
         targets: &targets,
         teams_allow_damage: &teams_allow_damage,
     };
-    game.non_living_store.tick(&world)
+    let discarded = game.non_living_store.tick(&world);
+    for _ in 0..game.non_living_store.rockets_attached_to(player_id) {
+        game.player.firework_boost();
+    }
+    discarded
 }

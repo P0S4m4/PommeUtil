@@ -217,6 +217,8 @@ fn send_scalar(id: i32, index: u8, value: &Value, event_tx: &Sender<NetworkEvent
         Value::Rotations(v) => MetaValue::Rotations(*v),
         Value::Direction(v) => MetaValue::Direction(*v),
         Value::OptionalUnsignedInt(v) => MetaValue::OptionalUnsignedInt(*v),
+        Value::BlockState(v) => MetaValue::BlockState(*v),
+        Value::OptionalBlockState(v) => MetaValue::OptionalBlockState(*v),
         _ => return,
     };
     send_ordered(event_tx, NetworkEvent::EntityData { id, index, value });
