@@ -5,6 +5,25 @@
 
 ---
 
+## Features
+
+Offline mode support
+
+<details>
+<summary>Render</summary>
+ <ul>
+  <li>FullBright</li>
+  <li>Zoom</li>
+ </ul>
+</details>
+
+<details>
+<summary>World</summary>
+ <ul>
+  <li>FastBreak</li>
+ </ul>
+</details>
+
 ## Contributing
 
 Contributions are welcome.
