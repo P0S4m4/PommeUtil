@@ -1124,6 +1124,9 @@ pub struct AppCore {
     player_faces_packed: bool,
     /// The inline-object keys currently packed.
     game_dynamic_atlas_keys: HashSet<String>,
+
+    pub hck: Box<super::super::hck::Hck>,
+    pub hckui: super::super::hck::ui::HckUi,
 }
 
 /// Folds the credits roll's keys into a `CREDITS_KEY_*` mask. Both control
@@ -1286,6 +1289,8 @@ impl AppCore {
             inline_atlas_dirty: false,
             player_faces_packed: false,
             game_dynamic_atlas_keys: HashSet::new(),
+            hck: Box::new(super::super::hck::Hck::new()),
+            hckui: super::super::hck::ui::HckUi::new(),
         };
         core.configure_resources();
         core

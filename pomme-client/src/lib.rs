@@ -19,6 +19,7 @@ mod discord;
 mod entity;
 #[cfg(feature = "test-harness")]
 mod harness;
+pub(crate) mod hck;
 mod headless;
 mod lang;
 mod logging;
