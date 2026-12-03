@@ -163,6 +163,9 @@ pub enum NetworkEvent {
     },
     /// `LEVEL_CHUNKS_LOAD_START`: the server has started sending the level.
     LevelChunksLoadStart,
+    /// `WIN_GAME`: the player left the End through its exit portal, and the
+    /// server waits for `PERFORM_RESPAWN` to bring it back.
+    WinGame,
     DimensionInfo(DimensionInfo),
     ChunkLoaded {
         pos: ChunkPos,
@@ -599,9 +602,10 @@ pub enum NetworkEvent {
         index: u8,
         value: MetaValue,
     },
+    /// `Entity.DATA_POSE`: a `Pose` id.
     EntityPose {
         id: i32,
-        is_crouching: bool,
+        pose: u32,
     },
     /// Vanilla `handleSetCamera`: view the world from entity `id`, which is
     /// the local player's own id when spectating ends.
@@ -665,9 +669,20 @@ pub enum NetworkEvent {
     SquidTentacleReset {
         id: i32,
     },
+    /// `TextDisplay.DATA_TEXT_ID`, styled.
+    DisplayText {
+        id: i32,
+        spans: Vec<crate::ui::text::TextSpan>,
+    },
     /// Entity event 4: iron golem punch.
     GolemPunch {
         id: i32,
+    },
+    /// Entity events 61 and 62 (the warden's tendrils and sonic boom) and 66
+    /// (the creaking's shudder).
+    MobEvent {
+        id: i32,
+        event: i8,
     },
     /// Entity events 11 / 34: iron golem flower offer start / stop.
     GolemOfferFlower {

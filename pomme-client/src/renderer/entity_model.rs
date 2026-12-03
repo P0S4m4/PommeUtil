@@ -6,41 +6,71 @@ use crate::renderer::chunk::mesher::pack_uv;
 use crate::renderer::rhi;
 use crate::util::clamped_lerp;
 
+mod animation_utils;
 mod armadillo;
 mod armor_stand;
 mod axolotl;
 mod bee;
+mod blaze;
 mod copper_golem_anim;
+mod creaking;
+mod creaking_anim;
+mod cushion;
 mod dolphin;
 mod elytra;
+mod end_crystal;
 mod ender_dragon;
 mod fox;
 mod ghast;
 mod goat;
+mod guardian;
+mod hoglin;
+mod illager;
 mod llama;
+mod magma_cube;
 mod panda;
 mod parrot;
+mod phantom;
+mod piglin;
 mod polar_bear;
 mod projectile;
+mod silverfish;
 mod sniffer_anim;
+mod strider;
 mod turtle;
+mod warden;
+mod warden_anim;
 mod wither;
+pub use animation_utils::ArmedAnims;
 pub use armadillo::*;
 pub use armor_stand::*;
 pub use axolotl::*;
 pub use bee::*;
+pub use blaze::*;
+pub use creaking::*;
+pub use cushion::*;
 pub use dolphin::*;
 pub use elytra::*;
+pub use end_crystal::*;
 pub use ender_dragon::*;
 pub use fox::*;
 pub use ghast::*;
 pub use goat::*;
+pub use guardian::*;
+pub use hoglin::*;
+pub use illager::*;
 pub use llama::*;
+pub use magma_cube::*;
 pub use panda::*;
 pub use parrot::*;
+pub use phantom::*;
+pub use piglin::*;
 pub use polar_bear::*;
 pub use projectile::*;
+pub use silverfish::*;
+pub use strider::*;
 pub use turtle::*;
+pub use warden::*;
 pub use wither::*;
 
 /// An entity or block-entity model vertex: its position, UV and face normal.
@@ -334,6 +364,17 @@ pub fn bake_model(parts: Vec<EntityPart>, tex_w: u32, tex_h: u32) -> BakedEntity
 
 /// [`bake_model`] in [`ModelConvention::BlockYUp`], for the models a
 /// renderer submits without `LivingEntityRenderer`'s flip.
+/// Vanilla `PartDefinition.retainExactParts`: the whole rig, with only the
+/// `keep` parts keeping their cubes, so a layer mesh poses as its body does.
+fn retain_exact_parts(mut parts: Vec<EntityPart>, keep: &[&str]) -> Vec<EntityPart> {
+    for part in &mut parts {
+        if !keep.contains(&part.name.as_str()) {
+            part.cubes.clear();
+        }
+    }
+    parts
+}
+
 pub(crate) fn bake_model_y_up(parts: Vec<EntityPart>, tex_w: u32, tex_h: u32) -> BakedEntityModel {
     bake_parts(parts, tex_w, tex_h, false).with_convention(ModelConvention::BlockYUp)
 }
@@ -709,6 +750,11 @@ fn zombie_parts() -> Vec<EntityPart> {
 
 pub fn bake_zombie_model() -> BakedEntityModel {
     bake_model(zombie_parts(), 64, 64)
+}
+
+/// Vanilla `ModelLayers.GIANT`: the humanoid mesh `MeshTransformer.scaling(6)`.
+pub fn bake_giant_model() -> BakedEntityModel {
+    bake_scaled(zombie_parts(), 6.0, 64)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2765,6 +2811,27 @@ pub fn bake_boat(
     (only(false), (!raft).then(|| only(true)))
 }
 
+/// JOML `Matrix4f.rotate(Quaternionfc)`: the quaternion's homogeneous form,
+/// which, unlike glam's, takes an unnormalized one as it is.
+pub(crate) fn quat_matrix(q: glam::Quat) -> Mat4 {
+    let (x, y, z, w) = (q.x, q.y, q.z, q.w);
+    let (w2, x2, y2, z2) = (w * w, x * x, y * y, z * z);
+    let (dzw, dxy, dxz, dyw, dyz, dxw) = (
+        2.0 * z * w,
+        2.0 * x * y,
+        2.0 * x * z,
+        2.0 * y * w,
+        2.0 * y * z,
+        2.0 * x * w,
+    );
+    Mat4::from_cols(
+        glam::Vec4::new(w2 + x2 - z2 - y2, dxy + dzw, dxz - dyw, 0.0),
+        glam::Vec4::new(dxy - dzw, y2 - z2 + w2 - x2, dyz + dxw, 0.0),
+        glam::Vec4::new(dyw + dxz, dyz - dxw, z2 - y2 - x2 + w2, 0.0),
+        glam::Vec4::W,
+    )
+}
+
 /// Vanilla `AbstractBoatRenderer.submit` between its yaw and the model: up
 /// 0.375, the hurt wobble and bubble tilt, then `scale(-1, -1, 1)`'s
 /// `rotY(90)`, written as `rotY(-90)` ahead of the convention's flip, which
@@ -2784,18 +2851,10 @@ pub fn boat_body_transform(
     }
     if !under_water && bubble_angle.abs() >= 1.0e-5 {
         // `Quaternionf.setAngleAxis(angle, 1, 0, 1)` leaves the axis
-        // unnormalized, and `Matrix4f.rotate` takes the quaternion's
-        // homogeneous form, so the tilt scales a touch as vanilla's does.
+        // unnormalized, so the tilt scales a touch as vanilla's does.
         let half = bubble_angle.to_radians() / 2.0;
         let (s, w) = (half.sin(), half.cos());
-        let (x2, z2, w2) = (s * s, s * s, w * w);
-        let (dxz, dzw, dxw) = (2.0 * s * s, 2.0 * s * w, 2.0 * s * w);
-        m *= Mat4::from_cols(
-            glam::Vec4::new(w2 + x2 - z2, dzw, dxz, 0.0),
-            glam::Vec4::new(-dzw, w2 - z2 - x2, dxw, 0.0),
-            glam::Vec4::new(dxz, -dxw, z2 - x2 + w2, 0.0),
-            glam::Vec4::W,
-        );
+        m *= quat_matrix(glam::Quat::from_xyzw(s, 0.0, s, w));
     }
     m * Mat4::from_rotation_y(-FRAC_PI_2)
         * Mat4::from_translation(Vec3::new(0.0, -MODEL_REBASE_Y / 16.0, 0.0))
@@ -3032,6 +3091,18 @@ fn skeleton_parts() -> Vec<EntityPart> {
 
 pub fn bake_skeleton_model() -> BakedEntityModel {
     bake_model(skeleton_parts(), 64, 32)
+}
+
+/// Vanilla `ModelLayers.WITHER_SKELETON`: the skeleton under
+/// `MeshTransformer.scaling(1.2)`.
+pub fn bake_wither_skeleton_model() -> BakedEntityModel {
+    bake_root_scaled(skeleton_parts(), 1.2, 64, 32)
+}
+
+/// Vanilla `ModelLayers.WITHER_SKELETON_ARMOR`: humanoid armor at the wither
+/// skeleton's 1.2 scale.
+pub fn bake_wither_skeleton_armor_model(slot: HumanoidArmorSlot) -> BakedEntityModel {
+    bake_root_scaled(humanoid_armor_parts(slot), 1.2, 64, 32)
 }
 
 /// Stray/bogged clothing (`SkeletonClothingLayer`): the thick humanoid mesh
@@ -4432,11 +4503,35 @@ fn bob_arm(age_in_ticks: f32, side: f32) -> (f32, f32) {
     (x, z)
 }
 
-/// Zombie: humanoid head/body/legs, but arms held out forward (the classic
-/// zombie pose) and raised higher when aggressive, plus the
-/// `AnimationUtils.animateZombieArms` attack swing driven by `attack_time`.
-// TODO: hardcodes vanilla's `raiseArms = true` path; a baby zombie holding an item
-// needs the `raiseArms = false` path. Implement once held items are rendered.
+/// Vanilla `AnimationUtils.animateZombieArms`: the right then left arm
+/// rotations. `raise_arms` is false for a baby holding an item, whose arms
+/// stay down.
+// TODO: the `SPEAR` and `THROW_TRIDENT` arm poses it leaves the arms alone for.
+fn zombie_arms(aggressive: bool, raise_arms: bool, swing: f32) -> [Vec3; 2] {
+    use std::f32::consts::PI;
+
+    use crate::physics::movement::mth_sin;
+    let arm_drop = if raise_arms {
+        -PI / if aggressive { 1.5 } else { 2.25 }
+    } else {
+        0.0
+    };
+    let attack_y = if raise_arms { 1.0 } else { -1.0 } * mth_sin(swing * PI);
+    let attack_x = mth_sin((1.0 - (1.0 - swing) * (1.0 - swing)) * PI);
+    let x_rot = arm_drop + attack_y * 1.2 - attack_x * 0.4;
+    let y_rot = 0.1 - attack_y * 0.6;
+    let side = if raise_arms { 1.0 } else { -1.0 };
+    [
+        Vec3::new(x_rot, -side * y_rot, 0.0),
+        Vec3::new(x_rot, side * y_rot, 0.0),
+    ]
+}
+
+/// Zombie: humanoid head/body/legs with `AnimationUtils.animateZombieArms`
+/// (the zombie half of `ZombieModel.setupAttackAnimation`), then
+/// `HumanoidModel`'s arm bob.
+// TODO: the `super.setupAttackAnimation` swing it runs first (body twist,
+// shoulder shift); `piglin.rs` has it as `humanoid_attack`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_zombie_anim(
     model: &BakedEntityModel,
@@ -4445,28 +4540,24 @@ pub fn compute_zombie_anim(
     walk_pos: f32,
     walk_speed: f32,
     aggressive: bool,
+    raise_arms: bool,
     age_in_ticks: f32,
     attack_time: f32,
 ) -> PartAnim {
     use std::f32::consts::PI;
     let mut anim = PartAnim::default();
-    let arm_drop = if aggressive { -PI / 1.5 } else { -PI / 2.25 };
-    // Vanilla `AnimationUtils.animateZombieArms` attack swing (0 at both endpoints,
-    // peaks mid-swing). Added on top of the held-out idle pose.
-    let attack_y = (attack_time * PI).sin();
-    let attack_x = ((1.0 - (1.0 - attack_time) * (1.0 - attack_time)) * PI).sin();
-    let arm_swing_x = attack_y * 1.2 - attack_x * 0.4;
+    let [right, left] = zombie_arms(aggressive, raise_arms, attack_time);
 
     for (i, part) in model.parts.iter().enumerate() {
         let rot = match part.name.as_str() {
             "head" => head_rotation(head_x_rot_deg, local_head_y_rot_deg),
             "right_arm" => {
                 let (bx, bz) = bob_arm(age_in_ticks, 1.0);
-                Vec3::new(arm_drop + arm_swing_x + bx, -0.1 + attack_y * 0.6, bz)
+                right + Vec3::new(bx, 0.0, bz)
             }
             "left_arm" => {
                 let (bx, bz) = bob_arm(age_in_ticks, -1.0);
-                Vec3::new(arm_drop + arm_swing_x + bx, 0.1 - attack_y * 0.6, bz)
+                left + Vec3::new(bx, 0.0, bz)
             }
             "right_leg" => Vec3::new((walk_pos * 0.6662).cos() * 1.4 * walk_speed, 0.0, 0.0),
             "left_leg" => Vec3::new((walk_pos * 0.6662 + PI).cos() * 1.4 * walk_speed, 0.0, 0.0),
@@ -4678,13 +4769,14 @@ pub fn compute_copper_golem_anim(
     d.emit(model)
 }
 
-/// Skeleton: standard humanoid limb swing; when aggressive the arms take the
-/// vanilla `HumanoidModel` `BOW_AND_ARROW` aim pose tracking the head (no held
-/// bow item is rendered). `age_in_ticks` is currently unused but kept for
-/// parity with the other humanoid anims.
-// TODO: aim pose is hardcoded right-handed and gated on `aggressive` alone;
-// vanilla keys it off the main arm and a held bow. Implement once held items
-// are rendered.
+/// Vanilla `SkeletonModel.setupAnim`: standard humanoid limb swing. An
+/// aggressive skeleton with a bow takes `HumanoidModel`'s `BOW_AND_ARROW` aim
+/// pose tracking the head; with anything else it holds both arms out and
+/// swings them with `attack_time`.
+// TODO: the aim pose is hardcoded right-handed; vanilla keys it off the main
+// arm. `HumanoidModel.setupAttackAnimation`'s swing (body twist, shoulder
+// shift) is missing.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_skeleton_anim(
     model: &BakedEntityModel,
     head_x_rot_deg: f32,
@@ -4692,26 +4784,48 @@ pub fn compute_skeleton_anim(
     walk_pos: f32,
     walk_speed: f32,
     aggressive: bool,
-    _age_in_ticks: f32,
+    holding_bow: bool,
+    age_in_ticks: f32,
+    attack_time: f32,
 ) -> PartAnim {
     use std::f32::consts::{FRAC_PI_2, PI};
     let mut anim = PartAnim::default();
     let head_x = head_x_rot_deg.to_radians();
     let head_y = local_head_y_rot_deg.to_radians();
+    let swing2 = (attack_time * PI).sin();
+    let swing = ((1.0 - (1.0 - attack_time) * (1.0 - attack_time)) * PI).sin();
+    let melee_x = -FRAC_PI_2 - (swing2 * 1.2 - swing * 0.4);
+    let melee_y = 0.1 - swing2 * 0.6;
+
+    // Every arm pose ends with `HumanoidModel`'s bob; the melee pose
+    // overwrites the arms and bobs them again (`AnimationUtils.bobArms`).
+    let bobbed = |rot: Vec3, side: f32| {
+        let (bx, bz) = bob_arm(age_in_ticks, side);
+        rot + Vec3::new(bx, 0.0, bz)
+    };
 
     for (i, part) in model.parts.iter().enumerate() {
         let rot = match part.name.as_str() {
             "head" => head_rotation(head_x_rot_deg, local_head_y_rot_deg),
             // `poseRightArm` BOW_AND_ARROW (right-handed): both arms point where the
             // head looks, the off hand swung slightly inward.
-            "right_arm" if aggressive => Vec3::new(-FRAC_PI_2 + head_x, -0.1 + head_y, 0.0),
-            "left_arm" if aggressive => Vec3::new(-FRAC_PI_2 + head_x, 0.1 + head_y + 0.4, 0.0),
-            "right_arm" => Vec3::new(
-                (walk_pos * 0.6662 + PI).cos() * 2.0 * walk_speed * 0.5,
-                0.0,
-                0.0,
+            "right_arm" if aggressive && holding_bow => {
+                bobbed(Vec3::new(-FRAC_PI_2 + head_x, -0.1 + head_y, 0.0), 1.0)
+            }
+            "left_arm" if aggressive && holding_bow => bobbed(
+                Vec3::new(-FRAC_PI_2 + head_x, 0.1 + head_y + 0.4, 0.0),
+                -1.0,
             ),
-            "left_arm" => Vec3::new((walk_pos * 0.6662).cos() * 2.0 * walk_speed * 0.5, 0.0, 0.0),
+            "right_arm" if aggressive => bobbed(Vec3::new(melee_x, -melee_y, 0.0), 1.0),
+            "left_arm" if aggressive => bobbed(Vec3::new(melee_x, melee_y, 0.0), -1.0),
+            "right_arm" => bobbed(
+                Vec3::new((walk_pos * 0.6662 + PI).cos() * walk_speed, 0.0, 0.0),
+                1.0,
+            ),
+            "left_arm" => bobbed(
+                Vec3::new((walk_pos * 0.6662).cos() * walk_speed, 0.0, 0.0),
+                -1.0,
+            ),
             "right_leg" => Vec3::new((walk_pos * 0.6662).cos() * 1.4 * walk_speed, 0.0, 0.0),
             "left_leg" => Vec3::new((walk_pos * 0.6662 + PI).cos() * 1.4 * walk_speed, 0.0, 0.0),
             _ => continue,
@@ -6569,6 +6683,46 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `AnimationUtils.animateZombieArms`: arms out, unless a baby holds
+    /// something, which keeps them down.
+    #[test]
+    fn a_baby_zombie_holding_an_item_keeps_its_arms_down() {
+        let model = bake_zombie_model();
+        let anim = |raise| compute_zombie_anim(&model, 0.0, 0.0, 0.0, 0.0, false, raise, 0.0, 0.0);
+        let bob_z = 0.1;
+        assert_eq!(
+            anim(true).rotation_of(&model, "right_arm"),
+            Vec3::new(-std::f32::consts::PI / 2.25, -0.1, bob_z)
+        );
+        assert_eq!(
+            anim(false).rotation_of(&model, "right_arm"),
+            Vec3::new(0.0, 0.1, bob_z)
+        );
+    }
+
+    /// `SkeletonModel.setupAnim`: an aggressive skeleton aims a bow, and
+    /// holds anything else out in front with the arms bobbing.
+    #[test]
+    fn an_aggressive_skeleton_aims_only_a_bow() {
+        use std::f32::consts::FRAC_PI_2;
+        let model = bake_wither_skeleton_model();
+        let anim = |bow| compute_skeleton_anim(&model, 0.0, 0.0, 0.0, 0.0, true, bow, 0.0, 0.0);
+        let bow = anim(true);
+        assert_eq!(
+            bow.rotation_of(&model, "right_arm"),
+            Vec3::new(-FRAC_PI_2, -0.1, 0.1)
+        );
+        let sword = anim(false);
+        assert_eq!(
+            sword.rotation_of(&model, "right_arm"),
+            Vec3::new(-FRAC_PI_2, -0.1, 0.1)
+        );
+        assert_eq!(
+            sword.rotation_of(&model, "left_arm"),
+            Vec3::new(-FRAC_PI_2, 0.1, -0.1)
+        );
+    }
 
     #[test]
     fn an_enderman_carrying_a_block_reaches_both_arms_forward() {

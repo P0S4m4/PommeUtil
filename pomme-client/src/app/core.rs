@@ -1133,7 +1133,7 @@ pub struct AppCore {
 /// keys count separately in vanilla's `speedupModifiers`, so this can't go
 /// through `InputState::ctrl_held`, which folds them into one winit modifier
 /// bit.
-fn credits_key_mask(mut is_set: impl FnMut(KeyCode) -> bool) -> u8 {
+pub(crate) fn credits_key_mask(mut is_set: impl FnMut(KeyCode) -> bool) -> u8 {
     [
         (KeyCode::ArrowUp, CREDITS_KEY_UP),
         (KeyCode::Space, CREDITS_KEY_SPACE),
@@ -1668,6 +1668,21 @@ impl AppCore {
         game.server_dialog = None;
     }
 
+    /// `Minecraft.setScreen` for a screen over the whole game: whatever was
+    /// open closes, any block breaking stops and the cursor comes free.
+    fn open_full_screen(
+        &mut self,
+        connection: &ConnectionHandle,
+        window: &Window,
+        game: &mut GameState,
+    ) {
+        game.interaction
+            .stop_destroying_for_screen(&connection.packet_tx);
+        self.replace_screen(connection, game);
+        game.close_menu();
+        self.release_cursor(window);
+    }
+
     pub(crate) fn open_death_screen(
         &mut self,
         connection: &ConnectionHandle,
@@ -1675,17 +1690,27 @@ impl AppCore {
         game: &mut GameState,
         message: Option<String>,
     ) {
-        game.interaction
-            .stop_destroying_for_screen(&connection.packet_tx);
-        self.replace_screen(connection, game);
-        game.close_menu();
-
+        self.open_full_screen(connection, window, game);
         if let Some(message) = message {
             game.death_message = message;
         }
         game.reset_death_screen();
         game.death_screen_open = true;
-        self.release_cursor(window);
+    }
+
+    /// Vanilla `ClientPacketListener.handleGameEvent`'s `WIN_GAME`.
+    fn open_win_screen(
+        &mut self,
+        connection: &ConnectionHandle,
+        window: &Window,
+        game: &mut GameState,
+    ) {
+        self.open_full_screen(connection, window, game);
+        game.respawn_sent = false;
+        game.win_screen = Some(crate::ui::win_screen::WinScreen::new(
+            &self.resources,
+            &self.user.username,
+        ));
     }
 
     pub fn send_respawn(&mut self, connection: &ConnectionHandle, game: &mut GameState) {
@@ -2532,6 +2557,7 @@ impl AppCore {
                         tracker.loading_packets_received();
                     }
                 }
+                NetworkEvent::WinGame => self.open_win_screen(connection, window, game),
                 NetworkEvent::BiomeColors { colors } => game.set_biome_climate(colors),
                 NetworkEvent::DimensionInfo(dim) => {
                     game.enter_dimension(
@@ -3220,10 +3246,9 @@ impl AppCore {
                 NetworkEvent::BlockEntityUpdate { pos, kind, nbt } => {
                     let chunk_pos = crate::position::ChunkPos::containing(pos);
                     if game.chunk_store.get_chunk(&chunk_pos).is_some() {
-                        game.chunk_store.block_entities.insert(
-                            pos,
-                            crate::world::block_entity::StoredBlockEntity::new(kind, nbt),
-                        );
+                        let entity = crate::world::block_entity::StoredBlockEntity::new(kind, nbt)
+                            .load_over(game.chunk_store.block_entities.get(&pos));
+                        game.chunk_store.block_entities.insert(pos, entity);
                     }
                 }
                 NetworkEvent::BlockEvent {
@@ -3248,6 +3273,13 @@ impl AppCore {
                         for (pos, state) in std::mem::take(&mut level.destroyed) {
                             block_break_effect(&self.audio, game, pos, state);
                         }
+                    } else if let Some(gateway) = game
+                        .chunk_store
+                        .block_entities
+                        .get_mut(&pos)
+                        .and_then(|entity| entity.gateway.as_mut())
+                    {
+                        gateway.trigger_event(action_id);
                     } else if action_id == 1 {
                         // Chest/shulker: the open-viewer count.
                         game.block_entity_anim.set_open_count(pos, action_parameter);
@@ -3447,6 +3479,11 @@ impl AppCore {
                                 entity.profile_name = info.map(|p| p.name.clone());
                             }
                             self.queue_player_skin(uuid, info.and_then(|p| p.textures.clone()));
+                        }
+                        // `Warden.recreateFromPacket`: data 1 spawns it emerging.
+                        if entity_type == pomme_registry::builtin::EntityKind::Warden && data == 1 {
+                            game.entity_store
+                                .set_pose(id, crate::entity::warden::POSE_EMERGING);
                         }
                     }
                     if entity_type == pomme_registry::builtin::EntityKind::Item {
@@ -3701,8 +3738,9 @@ impl AppCore {
                     // `HangingEntity.DATA_DIRECTION` moves its centre.
                     sync_hanging_position(game, id);
                 }
-                NetworkEvent::EntityPose { id, is_crouching } => {
-                    game.entity_store.set_crouching(id, is_crouching);
+                NetworkEvent::EntityPose { id, pose } => {
+                    game.entity_store.set_pose(id, pose);
+                    game.non_living_store.set_pose(id);
                 }
                 NetworkEvent::SetCamera { id } => {
                     if id == game.player.entity_id {
@@ -3805,9 +3843,14 @@ impl AppCore {
                         );
                     }
                 }
+                NetworkEvent::DisplayText { id, spans } => {
+                    game.non_living_store.set_display_text(id, spans);
+                }
                 NetworkEvent::GolemPunch { id } => {
                     game.entity_store.golem_punch(id);
+                    self.mob_event(game, id, 4);
                 }
+                NetworkEvent::MobEvent { id, event } => self.mob_event(game, id, event),
                 NetworkEvent::GolemOfferFlower { id, offering } => {
                     game.entity_store.set_golem_offering_flower(id, offering);
                 }
@@ -4239,8 +4282,28 @@ impl AppCore {
         game.position_remote_riders();
         super::sniffer::tick(&mut self.audio, game, renderer.camera_render_position());
         super::ender_dragon::tick(&self.audio, game);
+        super::illusioner::tick(&self.audio, game);
+        super::phantom::tick(&self.audio, game);
+        super::guardian::tick(&self.audio, game);
+        super::warden::tick(&self.audio, game);
         super::copper_golem::tick(&self.audio, game);
         panda_eating_particles(game, renderer.camera_render_position());
+    }
+
+    /// The creaking's and warden's entity `event`, and the sound the creaking
+    /// then makes (`Creaking.makeSound`).
+    fn mob_event(&self, game: &mut GameState, id: i32, event: i8) {
+        let silent = game.silent_entities.contains(&id);
+        if let Some((sound, pos)) = game.entity_store.mob_event(id, event, silent) {
+            self.audio.play_world_sound(
+                &crate::audio::SoundRef::event(sound),
+                crate::audio::CATEGORY_HOSTILE,
+                pos,
+                1.0,
+                crate::entity::voice_pitch(false),
+                fastrand::u64(..),
+            );
+        }
     }
 
     /// `LivingEntity.pushEntities` from every remote living entity's tick,
@@ -4644,6 +4707,7 @@ impl AppCore {
         let dx = game.player.position.x - game.player.prev_position.x;
         let dz = game.player.position.z - game.player.prev_position.z;
         crate::entity::update_walk_animation(
+            pomme_registry::builtin::EntityKind::Player,
             dx,
             0.0,
             dz,

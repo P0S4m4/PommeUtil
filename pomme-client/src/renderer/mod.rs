@@ -332,8 +332,11 @@ pub struct Renderer {
     weather_pipeline: WeatherPipeline,
     world_border_pipeline: pipelines::world_border::WorldBorderPipeline,
     custom_geometry_pipeline: pipelines::custom_geometry::CustomGeometryPipeline,
-    /// The next frame's paintings and orbs (`set_custom_geometry`).
-    custom_quads: Vec<pipelines::custom_geometry::CustomQuad>,
+    /// The next frame's custom geometry and `GameTime`
+    /// (`set_custom_geometry`).
+    custom_quads: (Vec<pipelines::custom_geometry::CustomQuad>, f32),
+    /// The text displays the next world frame draws.
+    text_displays: Vec<pipelines::text_display::TextDisplayRenderInfo>,
     particle_pipeline: ParticlePipeline,
     cloud_pipeline: CloudPipeline,
     world_text_pipeline: WorldTextPipeline,
@@ -693,7 +696,8 @@ impl Renderer {
             weather_pipeline,
             world_border_pipeline,
             custom_geometry_pipeline,
-            custom_quads: Vec::new(),
+            custom_quads: (Vec::new(), 0.0),
+            text_displays: Vec::new(),
             particle_pipeline,
             cloud_pipeline,
             world_text_pipeline,
@@ -1471,6 +1475,10 @@ impl Renderer {
     /// `CameraRenderState.orientation`.
     pub fn camera_orientation(&self) -> glam::Mat3 {
         self.camera.orientation()
+    }
+
+    pub fn camera_rotation_deg(&self) -> (f32, f32) {
+        self.camera.rotation_deg()
     }
 
     /// The render anchor (camera block position); world-space data uploaded
@@ -2282,9 +2290,22 @@ impl Renderer {
         self.menu_pipeline.geometry.spans_width(spans, scale)
     }
 
-    /// The paintings and orbs the next world frame draws.
-    pub fn set_custom_geometry(&mut self, quads: Vec<pipelines::custom_geometry::CustomQuad>) {
-        self.custom_quads = quads;
+    /// The custom geometry the next world frame draws, and its
+    /// `Globals.GameTime`.
+    pub fn set_custom_geometry(
+        &mut self,
+        quads: Vec<pipelines::custom_geometry::CustomQuad>,
+        game_time: f32,
+    ) {
+        self.custom_quads = (quads, game_time);
+    }
+
+    /// Hands the next world frame its text displays.
+    pub fn set_text_displays(
+        &mut self,
+        displays: Vec<pipelines::text_display::TextDisplayRenderInfo>,
+    ) {
+        self.text_displays = displays;
     }
 
     pub fn has_custom_texture(&self, texture: &pipelines::custom_geometry::CustomTexture) -> bool {
@@ -2305,6 +2326,23 @@ impl Renderer {
     ) -> (std::sync::Arc<str>, std::sync::Arc<[u32]>) {
         let item = self.held_item(name.to_string(), stack, None);
         (item.model.into(), item.item_tints.into())
+    }
+
+    /// `stack`'s mesh key, tints and display transform under
+    /// `ItemDisplayContext` id `context`, as an item display draws it.
+    pub fn item_context_draw(
+        &mut self,
+        name: &str,
+        stack: &pomme_item::ItemStackData,
+        context: u8,
+    ) -> (std::sync::Arc<str>, std::sync::Arc<[u32]>, glam::Mat4) {
+        let item = self.held_item(name.to_string(), stack, None);
+        let display = self.held_item_pipeline.context_display(&item, context);
+        (
+            item.model.into(),
+            item.item_tints.into(),
+            display.to_matrix(),
+        )
     }
 
     /// Local item-mesh classification and bounds used by dropped-item layout.
@@ -2698,9 +2736,14 @@ impl Renderer {
             self.particle_pipeline
                 .prepare(frame, &self.camera, particles);
             let camera = (self.camera_render_position() - self.camera.anchor()).as_vec3();
-            let custom = std::mem::take(&mut self.custom_quads);
-            self.custom_geometry_pipeline
-                .prepare(&self.ctx.device, frame, camera, &custom);
+            let (custom, game_time) = std::mem::take(&mut self.custom_quads);
+            self.custom_geometry_pipeline.prepare(
+                &self.ctx.device,
+                frame,
+                camera,
+                &custom,
+                game_time,
+            );
             let mut text = WorldTextVertices::default();
             if let Some(glyph_map) = self.menu_pipeline.mc_glyph_map() {
                 let anchor = self.camera.anchor();
@@ -2713,6 +2756,12 @@ impl Renderer {
                     nameplates,
                 );
                 pipelines::sign_text::push_signs(&mut text, anchor, glyph_map, signs);
+                pipelines::text_display::push_text_displays(
+                    &mut text,
+                    camera,
+                    glyph_map,
+                    &std::mem::take(&mut self.text_displays),
+                );
             }
             self.world_text_pipeline.prepare(frame, text);
         }
@@ -3068,6 +3117,13 @@ impl Renderer {
 
                 self.gpu_stamp(&encoder, frame, "post");
 
+                let overlay = match overlay.split_first() {
+                    Some((MenuElement::EndPortalBackground, rest)) => {
+                        self.custom_geometry_pipeline.draw_screen_portal(&mut pass);
+                        rest
+                    }
+                    _ => overlay,
+                };
                 let (blurred_pass, vbase, overlay) = self.draw_until_blur(
                     &encoder,
                     image_index,

@@ -8,7 +8,7 @@ use pomme_item::components::EquipmentSlot;
 use pomme_protocol::serverbound::{ContainerClick, GamePacket};
 use pomme_registry::builtin::{BlockEntityKind, EntityKind};
 
-use crate::app::core::{AppCore, PlayerInputState};
+use crate::app::core::{AppCore, PlayerInputState, credits_key_mask};
 use crate::app::input::{Action, InputKey, KeyBindings};
 use crate::app::level_load::LevelLoadTracker;
 use crate::app::phases::Gfx;
@@ -228,6 +228,8 @@ pub struct GameState {
     pub paused: bool,
     pub dead: bool,
     pub death_screen_open: bool,
+    /// Vanilla `WinScreen`, open after leaving the End.
+    pub win_screen: Option<crate::ui::win_screen::WinScreen>,
     pub show_death_screen: bool,
     pub hardcore: bool,
     /// The login packet's `onlineMode`: the tab list shows player heads.
@@ -616,6 +618,7 @@ impl GameState {
             paused: false,
             dead: false,
             death_screen_open: false,
+            win_screen: None,
             show_death_screen: true,
             hardcore: false,
             online_mode: false,
@@ -779,26 +782,52 @@ impl GameState {
     /// Where passenger `id` (a `kind`) of `vehicle_id` rides: its feet, for
     /// a rider facing `rider_yaw`, and how a boat turns it.
     // TODO: the vehicles whose `positionRider` adds more (horses rearing,
-    // camels, striders, minecarts on rails); non-living vehicles' yaw.
+    // camels, striders, minecarts on rails).
     fn seat(&self, vehicle_id: i32, id: i32, kind: EntityKind, rider_yaw: f32) -> Option<Seat> {
         let passengers = self.vehicle_passengers.get(&vehicle_id)?;
         let index = passengers.iter().position(|&p| p == id)?;
         let vehicle = self.entity_store.living.get(&vehicle_id);
-        let (position, vehicle_kind, yaw) = match vehicle {
-            Some(v) => (*v.position, v.entity_type, v.look_dir.y_rot_deg()),
-            None => (
-                glam::DVec3::from(*self.entity_positions.get(&vehicle_id)?),
-                *self.entity_kinds.get(&vehicle_id)?,
-                0.0,
+        let non_living = self.non_living_store.get(vehicle_id);
+        // `getDimensions(getPose())`'s height, which the local player's
+        // crouch, swim or glide and a remote player's crouch lower.
+        // TODO: a sleeping or dying vehicle's 0.2 (`SLEEPING_DIMENSIONS`,
+        // `Avatar.POSES`), and a living vehicle's size, age and `scale`
+        // (`living_entity_dimensions`, `getScale() * getAgeScale()`).
+        let (position, vehicle_kind, yaw, height) = match (vehicle, non_living) {
+            (Some(v), _) => (
+                *v.position,
+                v.entity_type,
+                v.look_dir.y_rot_deg(),
+                v.crouched_height()
+                    .unwrap_or(EntityDimensions::of(v.entity_type).height),
             ),
+            (None, Some(v)) => (*v.position, v.kind, 0.0, 0.0),
+            _ if vehicle_id == self.player.entity_id => (
+                *self.player.position,
+                EntityKind::Player,
+                self.player.look_dir.y_rot_deg(),
+                self.player.height() as f32,
+            ),
+            _ => {
+                let kind = *self.entity_kinds.get(&vehicle_id)?;
+                (
+                    glam::DVec3::from(*self.entity_positions.get(&vehicle_id)?),
+                    kind,
+                    0.0,
+                    EntityDimensions::of(kind).height,
+                )
+            }
         };
         let animal = crate::entity::is_animal(kind);
         let boat = vehicle.filter(|v| crate::entity::is_boat(v.entity_type));
-        let point = match boat {
-            Some(v) => {
+        let point = match (boat, non_living) {
+            (Some(v), _) => {
                 crate::entity::boat::passenger_attachment(v, index, passengers.len(), animal)
             }
-            None => EntityDimensions::passenger_attachment(vehicle_kind, index, yaw),
+            (None, Some(v)) => v.passenger_attachment(index),
+            (None, None) => {
+                EntityDimensions::passenger_attachment(vehicle_kind, height, index, yaw)
+            }
         };
         let full = passengers.len() == crate::entity::boat::max_passengers(vehicle_kind);
         Some(Seat {
@@ -839,41 +868,97 @@ impl GameState {
         }
     }
 
-    /// Vanilla `rideTick` for every other passenger, after the vehicles
-    /// tick: seated, and in a boat held to it (`AbstractBoat.clampRotation`).
-    pub fn position_remote_riders(&mut self) {
-        let riders: Vec<(i32, i32)> = self
-            .vehicle_passengers
+    /// Each passenger's vehicle.
+    fn rider_vehicles(&self) -> HashMap<i32, i32> {
+        self.vehicle_passengers
             .iter()
-            .flat_map(|(&vehicle, passengers)| passengers.iter().map(move |&id| (vehicle, id)))
-            .filter(|&(_, id)| id != self.player.entity_id)
+            .flat_map(|(&vehicle, riders)| riders.iter().map(move |&rider| (rider, vehicle)))
+            .collect()
+    }
+
+    /// The passengers other than the local player, each with its vehicle,
+    /// that are or ride on something non-living (`with_non_living`), and so
+    /// are seated once the non-living entities have ticked, or not; vehicles
+    /// before their riders, as `tickPassenger` recurses.
+    fn remote_riders(
+        &self,
+        vehicle_of: &HashMap<i32, i32>,
+        with_non_living: bool,
+    ) -> Vec<(i32, i32)> {
+        let non_living = |id: i32| self.non_living_store.get(id).is_some();
+        let mut riders: Vec<(i32, i32)> = vehicle_of
+            .iter()
+            .filter(|&(&rider, _)| {
+                rider != self.player.entity_id
+                    && (non_living(rider) || vehicle_chain(vehicle_of, rider).any(non_living))
+                        == with_non_living
+            })
+            .map(|(&rider, &vehicle)| (rider, vehicle))
             .collect();
-        for (vehicle_id, id) in riders {
-            let Some(e) = self.entity_store.living.get(&id) else {
-                continue;
-            };
-            let Some(seat) = self.seat(vehicle_id, id, e.entity_type, e.look_dir.y_rot_deg())
-            else {
-                continue;
-            };
-            let Some(e) = self.entity_store.living.get_mut(&id) else {
-                continue;
-            };
-            e.position = seat.feet.into();
-            let Some(boat) = seat.boat else {
-                continue;
-            };
-            e.body_y_rot_deg = boat.body;
-            if e.player_uuid.is_some() {
-                let yaw = clamp_rider_yaw(e.look_dir.y_rot_deg(), boat.body);
-                e.look_dir = LookDirection::new(yaw, e.look_dir.x_rot_deg());
-            } else {
-                // A mob faces the boat's way and `clampHeadRotationToBody`
-                // holds its head within the default 75 degrees.
-                e.look_dir = LookDirection::new(boat.body, e.look_dir.x_rot_deg());
-                let delta = crate::entity::wrap_degrees(boat.body - e.head_y_rot_deg);
-                e.head_y_rot_deg += delta - delta.clamp(-75.0, 75.0);
+        riders.sort_by_key(|&(rider, _)| vehicle_chain(vehicle_of, rider).count());
+        riders
+    }
+
+    /// The start of `rideTick` for the non-living passengers, before they
+    /// tick.
+    pub fn drop_non_living_rider_motion(&mut self) {
+        for &rider in self.vehicle_passengers.values().flatten() {
+            self.non_living_store.drop_motion(rider);
+        }
+    }
+
+    /// Vanilla `rideTick` for the passengers that are non-living or ride a
+    /// non-living vehicle, after those tick (`ClientLevel.tickPassenger`),
+    /// each vehicle seated before its riders.
+    // TODO: the local player riding a non-living vehicle is seated with the
+    // living riders, before that vehicle ticks.
+    pub fn position_non_living_riders(&mut self) {
+        for (id, vehicle_id) in self.remote_riders(&self.rider_vehicles(), true) {
+            match self.non_living_store.get(id) {
+                Some(e) => {
+                    if let Some(seat) = self.seat(vehicle_id, id, e.kind, e.y_rot) {
+                        self.non_living_store.seat(id, seat.feet);
+                    }
+                }
+                None => self.seat_living_rider(vehicle_id, id),
             }
+        }
+    }
+
+    /// Vanilla `rideTick` for every other living passenger of a living
+    /// vehicle, after the vehicles tick: seated, and in a boat held to it
+    /// (`AbstractBoat.clampRotation`).
+    pub fn position_remote_riders(&mut self) {
+        for (id, vehicle_id) in self.remote_riders(&self.rider_vehicles(), false) {
+            self.seat_living_rider(vehicle_id, id);
+        }
+    }
+
+    /// `rideTick` for a living passenger: seated, and in a boat held to it.
+    fn seat_living_rider(&mut self, vehicle_id: i32, id: i32) {
+        let Some(e) = self.entity_store.living.get(&id) else {
+            return;
+        };
+        let Some(seat) = self.seat(vehicle_id, id, e.entity_type, e.look_dir.y_rot_deg()) else {
+            return;
+        };
+        let Some(e) = self.entity_store.living.get_mut(&id) else {
+            return;
+        };
+        e.position = seat.feet.into();
+        let Some(boat) = seat.boat else {
+            return;
+        };
+        e.body_y_rot_deg = boat.body;
+        if e.player_uuid.is_some() {
+            let yaw = clamp_rider_yaw(e.look_dir.y_rot_deg(), boat.body);
+            e.look_dir = LookDirection::new(yaw, e.look_dir.x_rot_deg());
+        } else {
+            // A mob faces the boat's way and `clampHeadRotationToBody`
+            // holds its head within the default 75 degrees.
+            e.look_dir = LookDirection::new(boat.body, e.look_dir.x_rot_deg());
+            let delta = crate::entity::wrap_degrees(boat.body - e.head_y_rot_deg);
+            e.head_y_rot_deg += delta - delta.clamp(-75.0, 75.0);
         }
     }
 
@@ -982,7 +1067,7 @@ impl GameState {
     pub fn world_has_pointer(&self) -> bool {
         !self.paused
             && !self.dead
-            && !self.death_screen_open
+            && !self.full_screen_open()
             && !self.gui_open()
             && !self.chat.is_open()
     }
@@ -1034,6 +1119,12 @@ impl GameState {
             )
         });
         (effects, tooltip)
+    }
+
+    /// The death or win screen, which cover the whole screen and take every
+    /// input.
+    pub fn full_screen_open(&self) -> bool {
+        self.death_screen_open || self.win_screen.is_some()
     }
 
     pub fn gui_open(&self) -> bool {
@@ -1383,7 +1474,7 @@ impl GameState {
     /// No menu (pause, inventory, chat) is capturing input.
     pub fn input_live(&self) -> bool {
         !self.paused
-            && !self.death_screen_open
+            && !self.full_screen_open()
             && !self.gui_open()
             && !self.chat.is_open()
             && self.benchmark_result.is_none()
@@ -3139,7 +3230,7 @@ fn run_ticks(
         AppCore::tick_level_load(gfx.renderer.camera_render_position(), connection, game);
         // Vanilla Gui.tick falls back from dead health alone when no screen is
         // open, so death UI/auto-respawn must not depend on PlayerCombatKill.
-        let has_screen = game.death_screen_open
+        let has_screen = game.full_screen_open()
             || game.paused
             || game.options_from_game
             || game.gui_open()
@@ -3165,8 +3256,10 @@ fn run_ticks(
         }
         game.item_entity_store
             .tick(&game.chunk_store, game.block_registry.block_state_table());
+        game.drop_non_living_rider_motion();
         let discarded = tick_non_living(game, core.user.uuid);
         core.remove_entities(&mut gfx.renderer, game, &discarded);
+        game.position_non_living_riders();
         if !game.deterministic {
             game.level_runtime.animate_tick(
                 &game.block_registry,
@@ -3177,6 +3270,7 @@ fn run_ticks(
         game.particle_store
             .tick(&game.chunk_store, game.block_registry.block_state_table());
         game.block_entity_anim.tick();
+        game.chunk_store.block_entities.tick_gateways();
         crate::app::core::tick_moving_pistons(game);
         crate::app::core::play_movement_sounds(&core.audio, game);
         core.audio.tick_in_game();
@@ -3460,7 +3554,7 @@ pub fn update_game(
     // Chat counts as text capture too, so digits/E/Q/F type instead of acting
     // as game keys (vanilla suppresses KeyMappings while any screen is open).
     core.input.text_capture = game.wants_text_input() || game.chat.is_open();
-    let screen_open = game.paused || game.gui_open() || game.death_screen_open;
+    let screen_open = game.paused || game.gui_open() || game.full_screen_open();
     core.input.set_menu_capture(screen_open);
     core.input.controls = core.menu.controls;
     core.input
@@ -3942,7 +4036,7 @@ pub fn update_game(
         && !game.gui_open()
         && !game.chat.is_open()
         && !game.dead
-        && !game.death_screen_open
+        && !game.full_screen_open()
     {
         let r = &gfx.renderer;
         crate::ui::player_tab::build_player_tab_overlay(
@@ -4214,6 +4308,26 @@ pub fn update_game(
         elements.extend(result.elements);
         core.input.clear_just_pressed_actions();
         core.sync_display_mode(&gfx.window);
+    } else if let Some(win) = game.win_screen.as_mut() {
+        // Its end portal covers everything drawn before it.
+        elements.clear();
+        let r = &gfx.renderer;
+        let finished = win.build(
+            &mut elements,
+            sw,
+            sh,
+            gs,
+            dt,
+            credits_key_mask(|code| core.input.key_pressed(code)),
+            credits_key_mask(|code| core.input.key_just_pressed(code)),
+            &|spans| r.menu_spans_width(spans, common::FONT_SIZE),
+        );
+        if finished {
+            // The `onFinished` `ClientPacketListener` gave it.
+            game.win_screen = None;
+            core.send_respawn(connection, game);
+            core.apply_cursor_grab(&gfx.window, Some(game));
+        }
     } else if game.death_screen_open && !dialog_open {
         let cursor = core.input.cursor_pos();
         let clicked = core.input.left_just_pressed() && !game.respawn_sent;
@@ -5002,16 +5116,27 @@ pub fn update_game(
         chunks: &game.chunk_store,
         table: game.block_registry.block_state_table(),
     };
+    let player_eye = game
+        .player
+        .prev_position
+        .lerp(game.player.position, partial_tick as f64)
+        + glam::dvec3(0.0, f64::from(game.player.target_eye_height()), 0.0);
     let player_light = entity_light(
         &world_light,
         EntityKind::Player,
-        game.player
-            .prev_position
-            .lerp(game.player.position, partial_tick as f64)
-            + glam::dvec3(0.0, f64::from(game.player.target_eye_height()), 0.0),
+        player_eye,
         game.player.on_fire,
         0,
     );
+    // `Minecraft.getCameraEntity().getEyePosition`.
+    let camera_eye = match game.camera_entity {
+        Some(id) => game
+            .entity_store
+            .living
+            .get(&id)
+            .map(|e| *e.eye_position(partial_tick)),
+        None => Some(*player_eye),
+    };
 
     let mut entity_renders: Vec<EntityRenderInfo> = if benchmark_running {
         Vec::new()
@@ -5019,13 +5144,15 @@ pub fn update_game(
         // Vanilla `LevelExtractor` skips the camera entity unless the camera
         // is detached.
         let first_person = gfx.renderer.is_first_person();
+        let mut images = Vec::new();
         let passengers: HashSet<i32> = game
             .vehicle_passengers
             .values()
             .flatten()
             .copied()
             .collect();
-        game.entity_store
+        let mut renders = game
+            .entity_store
             .living
             .iter()
             .filter(|&(&id, _)| !(first_person && game.camera_entity == Some(id)))
@@ -5048,14 +5175,19 @@ pub fn update_game(
                     .prev_look_dir
                     .x_rot_deg()
                     .lerp(e.look_dir.x_rot_deg(), partial_tick);
-                EntityRenderInfo {
+                let info = EntityRenderInfo {
                     position: interp_pos + extras.render_offset,
                     outline_color: outline(
                         e.is_glowing,
                         e.entity_type == EntityKind::Player,
                         &name,
                     ),
-                    visibility: visibility(e.is_invisible, &name),
+                    // `IllusionerRenderer.isBodyVisible`.
+                    visibility: if e.entity_type == EntityKind::Illusioner {
+                        Visibility::Visible
+                    } else {
+                        visibility(e.is_invisible, &name)
+                    },
                     pack_shadow: if game.riding_vehicle_id == Some(entity_id) {
                         PackShadow::Player
                     } else if game.tab_list.is_spectator(e) {
@@ -5067,7 +5199,7 @@ pub fn update_game(
                         &world_light,
                         e.entity_type,
                         e.eye_position(partial_tick),
-                        e.is_on_fire,
+                        e.on_fire_flag(),
                         e.dark_ticks,
                     ),
                     head_y_rot_deg,
@@ -5080,7 +5212,7 @@ pub fn update_game(
                     sleeping_eye_height: standing_eye_height(e.entity_type, e.is_baby),
                     is_baby: e.is_baby,
                     is_crouching: e.is_crouching,
-                    flame: (super::flame::displays_fire(e.entity_type, e.is_on_fire)
+                    flame: (super::flame::displays_fire(e.entity_type, e.on_fire_flag())
                         && !game.tab_list.is_spectator(e))
                     .then(|| crate::entity::living_entity_dimensions(e)),
                     elytra_rot: e.elytra.rot(partial_tick),
@@ -5105,16 +5237,28 @@ pub fn update_game(
                     is_unhappy: e.unhappy_counter > 0,
                     head_y_offset: extras.head_y_offset,
                     head_x_rot_deg_override: extras.head_x_rot_deg_override,
-                    has_red_overlay: has_red_overlay(e.hurt_time, e.death_time),
+                    // `CreakingRenderer.extractRenderState`'s tearing-down
+                    // overrides, which leave any other mob's alone.
+                    has_red_overlay: e
+                        .creaking
+                        .render_red_overlay(has_red_overlay(e.hurt_time, e.death_time)),
                     rowing_time_left: e.boat_sim.rowing_time(0, partial_tick),
                     rowing_time_right: e.boat_sim.rowing_time(1, partial_tick),
-                    death_time: render_death_time(e.death_time, partial_tick),
+                    death_time: e
+                        .creaking
+                        .render_death_time(render_death_time(e.death_time, partial_tick)),
                     aggressive: e.aggressive,
                     flap: extras.flap,
                     flap_speed: extras.flap_speed,
                     is_creepy: e.is_creepy,
-                    is_converting: e.is_converting,
-                    is_holding_item: e.equipment(EquipmentSlot::Mainhand).is_some(),
+                    // `isShaking`: `StriderRenderer` adds `isSuffocating`,
+                    // `HoglinRenderer` and `PiglinRenderer` `isConverting`.
+                    is_converting: e.is_converting
+                        || e.is_suffocating
+                        || e.is_zombifying(game.environment.piglins_zombify),
+                    main_hand: e
+                        .equipment(EquipmentSlot::Mainhand)
+                        .map(pomme_item::ItemStack::kind),
                     held_items: [true, false]
                         .map(|right| e.item_held_by_arm(right).and_then(held_stack)),
                     nose_wobble_speed: extras.nose_wobble_speed,
@@ -5136,6 +5280,7 @@ pub fn update_game(
                     animate_tail: extras.animate_tail,
                     is_in_water: e.is_in_water,
                     tentacle_angle: extras.tentacle_angle,
+                    squish: extras.squish,
                     bat_resting: e.bat_resting,
                     bat_elapsed_secs: extras.bat_elapsed_secs,
                     sniffer: extras.sniffer,
@@ -5144,6 +5289,8 @@ pub fn update_game(
                     llama_decor: extras.llama_decor,
                     happy_ghast_harness: extras.happy_ghast_harness,
                     happy_ghast: extras.happy_ghast,
+                    saddle: extras.saddle,
+                    is_ridden: e.is_vehicle,
                     bee: extras.bee,
                     fox: extras.fox,
                     axolotl: extras.axolotl,
@@ -5155,7 +5302,21 @@ pub fn update_game(
                     parrot: extras.parrot,
                     dolphin_moving: extras.dolphin_moving,
                     turtle: extras.turtle,
+                    piglin: extras.piglin,
+                    illager: extras.illager,
+                    guardian: guardian_anims(e, partial_tick, game, camera_eye),
+                    creaking: extras.creaking,
+                    warden: extras.warden,
                     arrow_shake: 0.0,
+                    crystal_shows_bottom: true,
+                    crystal_beam: e.ender_dragon.nearest_crystal.map(|crystal| {
+                        super::end_crystal::dragon_beam(
+                            *interp_pos,
+                            &crystal,
+                            &game.non_living_store,
+                            partial_tick,
+                        )
+                    }),
                     armor_stand: extras.armor_stand,
                     golem_attack_ticks: extras.golem_attack_ticks,
                     golem_offer_flower_ticks: extras.golem_offer_flower_ticks,
@@ -5165,17 +5326,28 @@ pub fn update_game(
                     layer_block: layer_block(e, game.block_registry.block_state_table()),
                     age_in_ticks: e.age_in_ticks as f32 + partial_tick,
                     attack_time: e.swing_progress(partial_tick),
-                    // `EnderDragonRenderer.affectedByCulling`.
-                    skip_cull: e.entity_type == EntityKind::EnderDragon,
+                    // `EnderDragonRenderer.affectedByCulling`, and a guardian's
+                    // beam drawing off screen (`GuardianRenderer.shouldRender`).
+                    skip_cull: e.entity_type == EntityKind::EnderDragon
+                        || e.guardian.attack_target != 0,
                     shadow: ShadowCaster {
                         position: *interp_pos,
                         offset: extras.render_offset,
                         radius,
                         strength,
                     },
+                };
+                if e.entity_type == EntityKind::Illusioner && e.is_invisible {
+                    let [first, rest @ ..] =
+                        crate::app::illusioner::images(&info, e.illusioner.offsets(partial_tick));
+                    images.extend(rest);
+                    return first;
                 }
+                info
             })
-            .collect()
+            .collect::<Vec<_>>();
+        renders.extend(images);
+        renders
     };
 
     // Vanilla only extracts the local player while it's the camera entity;
@@ -5339,6 +5511,7 @@ pub fn update_game(
             frustum: gfx.renderer.frustum_planes(),
             anchor: gfx.renderer.camera_anchor(),
             orientation: gfx.renderer.camera_orientation(),
+            camera_rot: gfx.renderer.camera_rotation_deg(),
             partial: partial_tick,
             flames,
             block_render: game.block_registry.render_view(),
@@ -5355,15 +5528,26 @@ pub fn update_game(
     item_renders.extend(non_living.items);
     moving_block_renders.extend(non_living.moving_blocks);
     let mut custom_quads = non_living.quads;
+    gfx.renderer.set_text_displays(non_living.text_displays);
     let anchor = gfx.renderer.camera_anchor();
     for info in &entity_renders {
+        let relative = (*info.position - anchor).as_vec3();
         if let Some(size) = info.flame {
-            let relative = (*info.position - anchor).as_vec3();
             flames.push(&mut custom_quads, relative, size, info.light);
         }
+        if let Some(beam) = info.guardian.beam {
+            super::guardian_beam::push_beam(&mut custom_quads, relative, beam);
+        }
+        if let Some((start, delta)) = info.crystal_beam {
+            super::end_crystal::push_beam(
+                &mut custom_quads,
+                relative + start,
+                delta,
+                info.age_in_ticks,
+                info.light,
+            );
+        }
     }
-    gfx.renderer.set_custom_geometry(custom_quads);
-
     let mut shadow_casters = if core.menu.entity_shadows && !benchmark_running {
         shadow_casters(
             &entity_renders,
@@ -5410,40 +5594,36 @@ pub fn update_game(
             .collect()
     };
 
+    // Vanilla `BlockEntityRenderer.shouldRender` keeps those within their
+    // view distance of the camera, and `LevelExtractor` takes them from
+    // compiled sections; of those, the camera's pass draws the ones in
+    // sections it sees, faded in to 0.3, and the shadow pass all of them.
+    // `None` for one left out, else whether the camera sees it.
+    let eye = gfx.renderer.camera_render_position();
+    let min_section_y = game.chunk_store.min_y() >> 4;
+    let block_entity_shown = |pos: &BlockPos, view_distance: f64| {
+        if pos.center().distance_squared(eye) >= view_distance * view_distance {
+            return None;
+        }
+        let column = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        let section = (pos.y >> 4) - min_section_y;
+        game.compiled
+            .get(&column)
+            .is_some_and(|mask| mask & section_bit(section) != 0)
+            .then(|| {
+                gfx.renderer
+                    .chunk_section_shows_block_entities(column, section)
+            })
+    };
     let (block_entity_renders, camera_block_entities) = if benchmark_running {
         (Vec::new(), 0)
     } else {
-        // Vanilla `BlockEntityRenderer.shouldRender` keeps those within 64
-        // blocks of the camera, and `LevelExtractor` takes them from compiled
-        // sections; of those, the camera's pass draws the ones in sections it
-        // sees, faded in to 0.3, and the shadow pass all of them.
-        let eye = gfx.renderer.camera_render_position();
-        let min_section_y = game.chunk_store.min_y() >> 4;
         let mut renders: Vec<(bool, crate::renderer::BlockEntityRenderInfo)> = game
             .chunk_store
             .block_entities
             .near(eye, 64.0)
             .filter_map(|(pos, be)| {
-                let center = glam::DVec3::new(
-                    f64::from(pos.x) + 0.5,
-                    f64::from(pos.y) + 0.5,
-                    f64::from(pos.z) + 0.5,
-                );
-                if center.distance_squared(eye) >= 64.0 * 64.0 {
-                    return None;
-                }
-                let column = ChunkPos::new(pos.x >> 4, pos.z >> 4);
-                let section = (pos.y >> 4) - min_section_y;
-                if !game
-                    .compiled
-                    .get(&column)
-                    .is_some_and(|mask| mask & section_bit(section) != 0)
-                {
-                    return None;
-                }
-                let camera = gfx
-                    .renderer
-                    .chunk_section_shows_block_entities(column, section);
+                let camera = block_entity_shown(pos, 64.0)?;
                 let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
                 let block_state_data = game.block_registry.block_state_data(state);
                 let id = block_state_data.id();
@@ -5533,6 +5713,44 @@ pub fn update_game(
             camera_len,
         )
     };
+    if !benchmark_running {
+        for (pos, be) in game.chunk_store.block_entities.near(eye, 256.0) {
+            let Some(view_distance) = super::end_portal::view_distance(be.kind) else {
+                continue;
+            };
+            if block_entity_shown(pos, view_distance) != Some(true) {
+                continue;
+            }
+            let state_at = |pos: BlockPos| {
+                let state = game.chunk_store.get_block_state(pos.x, pos.y, pos.z);
+                game.block_registry.block_state_data(state)
+            };
+            let block = state_at(*pos);
+            if !crate::world::block_entity::is_block_entity_block(block.id()) {
+                continue;
+            }
+            let origin = (pos.corner() - anchor).as_vec3();
+            if let Some(gateway) = &be.gateway {
+                super::end_portal::push_gateway_beam(
+                    &mut custom_quads,
+                    gateway,
+                    origin,
+                    partial_tick,
+                    game.sky_state.game_time,
+                    game.chunk_store.min_y() + game.chunk_store.height() as i32 - 1,
+                );
+            }
+            super::end_portal::push_quads(&mut custom_quads, be.kind, origin, |direction| {
+                let [dx, dy, dz] = direction.offset();
+                let neighbour = state_at(BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz));
+                crate::renderer::chunk::mesher::should_render_face(block, neighbour, direction)
+            });
+        }
+    }
+    gfx.renderer.set_custom_geometry(
+        custom_quads,
+        ((game.sky_state.game_time % 24000) as f32 + partial_tick) / 24000.0,
+    );
 
     let weather_columns = if benchmark_running {
         Vec::new()
@@ -5636,7 +5854,7 @@ pub fn update_game(
                     &world_light,
                     entity.entity_type,
                     entity.eye_position(partial_tick),
-                    entity.is_on_fire,
+                    entity.on_fire_flag(),
                     entity.dark_ticks,
                 ),
             });
@@ -6326,12 +6544,14 @@ struct EntityExtras {
     feeding_anim: f32,
     animate_tail: bool,
     tentacle_angle: f32,
+    squish: f32,
     bat_elapsed_secs: Option<f32>,
     sniffer: crate::renderer::entity_model::SnifferAnims,
     allay: crate::renderer::entity_model::AllayAnims,
     copper_golem: crate::renderer::entity_model::CopperGolemAnims,
     llama_decor: Option<crate::renderer::pipelines::entity_renderer::LlamaDecor>,
     happy_ghast_harness: Option<crate::renderer::pipelines::entity_renderer::ArmorRenderInfo>,
+    saddle: Option<crate::renderer::pipelines::entity_renderer::ArmorRenderInfo>,
     happy_ghast: crate::renderer::entity_model::HappyGhastAnims,
     bee: crate::renderer::entity_model::BeeAnims,
     fox: crate::renderer::entity_model::FoxAnims,
@@ -6346,6 +6566,10 @@ struct EntityExtras {
     parrot: crate::renderer::entity_model::ParrotAnims,
     dolphin_moving: bool,
     turtle: crate::renderer::entity_model::TurtleAnims,
+    piglin: crate::renderer::entity_model::PiglinAnims,
+    illager: crate::renderer::entity_model::IllagerAnims,
+    creaking: crate::renderer::entity_model::CreakingAnims,
+    warden: crate::renderer::entity_model::WardenAnims,
     golem_attack_ticks: f32,
     golem_offer_flower_ticks: u32,
 }
@@ -6385,7 +6609,7 @@ fn slot0_tints(shown: bool) -> [Option<[f32; 4]>; MAX_OVERLAYS] {
 /// Slot-0 overlay picked by a 1-based id (0 draws nothing), as
 /// (`overlay_tints`, `overlay_variants`).
 fn slot0_overlay(id: u32) -> ([Option<[f32; 4]>; MAX_OVERLAYS], [u32; MAX_OVERLAYS]) {
-    (slot0_tints(id != 0), [id.saturating_sub(1), 0, 0, 0])
+    (slot0_tints(id != 0), [id.saturating_sub(1), 0, 0, 0, 0])
 }
 
 fn entity_extras(
@@ -6464,6 +6688,11 @@ fn entity_extras(
             ..Default::default()
         },
         EntityKind::SulfurCube => sulfur_cube_extras(e, alpha),
+        EntityKind::MagmaCube => EntityExtras {
+            squish: cube_squish(e, alpha),
+            body_transform: Some(cube_size_and_squish(e, alpha, true)),
+            ..Default::default()
+        },
         EntityKind::Allay => EntityExtras {
             allay: crate::renderer::entity_model::AllayAnims {
                 dancing: e.allay.dancing,
@@ -6554,7 +6783,40 @@ fn entity_extras(
             ..Default::default()
         },
         EntityKind::Panda => panda_extras(e, alpha),
+        // `AbstractHoglinRenderer.extractRenderState`.
+        EntityKind::Hoglin | EntityKind::Zoglin => EntityExtras {
+            golem_attack_ticks: e.golem_attack_ticks.into(),
+            ..Default::default()
+        },
         EntityKind::EnderDragon => ender_dragon_extras(e, alpha),
+        // `PhantomRenderer.extractRenderState`, `setupRotations` and `scale`,
+        // and its `PhantomEyesLayer`.
+        EntityKind::Warden => warden_extras(e, alpha),
+        // `CreakingRenderer.extractRenderState` and its eyes layer.
+        EntityKind::Creaking => {
+            let c = &e.creaking;
+            let clock = |start: Option<u32>| start.map(|start| anim_clock_secs(e, start, alpha));
+            EntityExtras {
+                creaking: crate::renderer::entity_model::CreakingAnims {
+                    attack: clock(c.attack_start()),
+                    invulnerability: clock(c.invulnerability_start()),
+                    death: clock(c.death_start()),
+                    can_move: c.can_move(),
+                    eyes_glowing: c.eyes_glowing(),
+                },
+                overlay_tints: slot0_tints(c.eyes_glowing()),
+                ..Default::default()
+            }
+        }
+        EntityKind::Phantom => EntityExtras {
+            overlay_tints: SLOT0_TINTS,
+            flap: crate::app::phantom::flap_time(entity_id, e.age_in_ticks as f32 + alpha),
+            body_transform: Some(crate::renderer::entity_model::phantom_body_transform(
+                e.view_look(alpha).x_rot_deg(),
+                e.phantom_size,
+            )),
+            ..Default::default()
+        },
         EntityKind::Wither => wither_extras(e, alpha),
         // `GhastRenderer.getTextureLocation`.
         EntityKind::Ghast => EntityExtras {
@@ -6562,6 +6824,24 @@ fn entity_extras(
             ..Default::default()
         },
         EntityKind::HappyGhast => happy_ghast_extras(e, item_tags),
+        EntityKind::Piglin | EntityKind::PiglinBrute | EntityKind::ZombifiedPiglin => {
+            EntityExtras {
+                piglin: piglin_anims(e, alpha, item_tags),
+                ..Default::default()
+            }
+        }
+        kind if crate::entity::is_illager(kind) => EntityExtras {
+            illager: illager_anims(e, alpha),
+            ..Default::default()
+        },
+        // `StriderRenderer.extractRenderState` and `getTextureLocation`.
+        EntityKind::Strider => EntityExtras {
+            variant_index: e.is_suffocating as u32,
+            saddle: e
+                .equipment(EquipmentSlot::Saddle)
+                .and_then(crate::renderer::pipelines::entity_renderer::equipment_render_info),
+            ..Default::default()
+        },
         EntityKind::Parrot => parrot_extras(e, alpha),
         EntityKind::Sniffer => EntityExtras {
             sniffer: sniffer_anims(e, alpha),
@@ -6620,6 +6900,170 @@ fn wither_extras(e: &crate::entity::LivingEntity, alpha: f32) -> EntityExtras {
         overlay_tints: slot0_tints(crate::entity::wither::is_powered(e.health, e.max_health)),
         body_transform: Some(glam::Mat4::from_scale(glam::Vec3::splat(scale))),
         ..Default::default()
+    }
+}
+
+/// Vanilla `PiglinRenderer.extractRenderState` with `Piglin.getArmPose` and
+/// `PiglinBrute.getArmPose`; a zombified piglin keeps the `DEFAULT` pose.
+fn piglin_anims(
+    e: &crate::entity::LivingEntity,
+    alpha: f32,
+    item_tags: &crate::recipe::ItemTags,
+) -> crate::renderer::entity_model::PiglinAnims {
+    use pomme_registry::builtin::{DataComponentKind, ItemKind};
+
+    use crate::renderer::entity_model::PiglinArmPose;
+    let held = |slot| e.equipment(slot).and_then(|stack| stack.as_present());
+    let (main, off) = (held(EquipmentSlot::Mainhand), held(EquipmentSlot::Offhand));
+    // `AbstractPiglin.isHoldingMeleeWeapon`.
+    let melee = e.aggressive && main.is_some_and(|d| d.has_component(DataComponentKind::Tool));
+    let arm_pose = match e.entity_type {
+        EntityKind::PiglinBrute if melee => PiglinArmPose::AttackingWithMeleeWeapon,
+        EntityKind::Piglin if e.is_dancing => PiglinArmPose::Dancing,
+        EntityKind::Piglin if off.is_some_and(|d| item_tags.is_tagged("piglin_loved", d.kind)) => {
+            PiglinArmPose::AdmiringItem
+        }
+        EntityKind::Piglin if melee => PiglinArmPose::AttackingWithMeleeWeapon,
+        EntityKind::Piglin if e.is_charging_crossbow => PiglinArmPose::CrossbowCharge,
+        // `isHolding(Items.CROSSBOW) && CrossbowItem.isCharged(getWeaponItem())`.
+        EntityKind::Piglin
+            if e.is_holding(ItemKind::Crossbow)
+                && main
+                    .and_then(|d| d.component::<pomme_item::components::ChargedProjectiles>())
+                    .is_some_and(|charged| !charged.items.is_empty()) =>
+        {
+            PiglinArmPose::CrossbowHold
+        }
+        _ => PiglinArmPose::Default,
+    };
+    armed_anims(e, alpha, arm_pose)
+}
+
+/// Vanilla `IllagerRenderer.extractRenderState` with each illager's
+/// `getArmPose`.
+// TODO: a casting spellcaster's `ENTITY_EFFECT` hand particles
+// (`SpellcasterIllager.tick`; no entity effect particle yet).
+fn illager_anims(
+    e: &crate::entity::LivingEntity,
+    alpha: f32,
+) -> crate::renderer::entity_model::IllagerAnims {
+    use pomme_registry::builtin::ItemKind;
+
+    use crate::renderer::entity_model::IllagerArmPose as Pose;
+    // `SpellcasterIllager.isCastingSpell`.
+    let casting = e.spell_id > 0;
+    let arm_pose = match e.entity_type {
+        EntityKind::Pillager if e.is_charging_crossbow => Pose::CrossbowCharge,
+        EntityKind::Pillager if e.is_holding(ItemKind::Crossbow) => Pose::CrossbowHold,
+        EntityKind::Pillager if e.aggressive => Pose::Attacking,
+        EntityKind::Pillager => Pose::Neutral,
+        EntityKind::Vindicator if e.aggressive => Pose::Attacking,
+        EntityKind::Evoker | EntityKind::Illusioner if casting => Pose::Spellcasting,
+        EntityKind::Vindicator | EntityKind::Evoker if e.is_celebrating => Pose::Celebrating,
+        EntityKind::Illusioner if e.aggressive => Pose::BowAndArrow,
+        _ => Pose::Crossed,
+    };
+    armed_anims(e, alpha, arm_pose)
+}
+
+/// Vanilla `WardenRenderer.extractRenderState`, and its emissive layers'
+/// alphas as the overlay tints; a layer at most `1.0E-5` is skipped, and all
+/// of them while it's invisible.
+fn warden_extras(e: &crate::entity::LivingEntity, alpha: f32) -> EntityExtras {
+    let w = &e.warden;
+    let clock = |start: Option<u32>| start.map(|start| anim_clock_secs(e, start, alpha));
+    let warden = crate::renderer::entity_model::WardenAnims {
+        tendril: w.tendril_animation(alpha),
+        heart: w.heart_animation(alpha),
+        roar: clock(w.roar_start()),
+        sniff: clock(w.sniff_start()),
+        emerge: clock(w.emerge_start()),
+        digging: clock(w.digging_start()),
+        attack: clock(w.attack_start()),
+        sonic_boom: clock(w.sonic_boom_start()),
+    };
+    let alphas =
+        crate::renderer::entity_model::warden_layer_alphas(e.age_in_ticks as f32 + alpha, &warden);
+    let mut overlay_tints = [None; MAX_OVERLAYS];
+    for (tint, layer_alpha) in overlay_tints.iter_mut().zip(alphas) {
+        *tint = (!e.is_invisible && layer_alpha > 1.0e-5).then_some([1.0, 1.0, 1.0, layer_alpha]);
+    }
+    EntityExtras {
+        warden,
+        overlay_tints,
+        ..Default::default()
+    }
+}
+
+/// Vanilla `GuardianRenderer.extractRenderState`: what its eye watches (its
+/// attack target, else the camera entity) and the beam to its target.
+fn guardian_anims(
+    e: &crate::entity::LivingEntity,
+    partial: f32,
+    game: &GameState,
+    camera_eye: Option<glam::DVec3>,
+) -> crate::renderer::entity_model::GuardianAnims {
+    use crate::renderer::entity_model::{GuardianAnims, GuardianBeam};
+    if !crate::entity::is_guardian(e.entity_type) {
+        return GuardianAnims::default();
+    }
+    // The attack target's middle and eye, as `GuardianRenderer.getPosition`
+    // and `getEyePosition` find them.
+    let target = (e.guardian.attack_target != 0)
+        .then(|| {
+            let id = e.guardian.attack_target;
+            if id == game.player.entity_id {
+                let pos = game
+                    .player
+                    .prev_position
+                    .lerp(game.player.position, f64::from(partial));
+                Some((
+                    *pos + glam::DVec3::Y * game.player.height() * 0.5,
+                    *pos + glam::DVec3::Y * f64::from(game.player.target_eye_height()),
+                ))
+            } else {
+                let target = game.entity_store.living.get(&id)?;
+                let pos = target
+                    .prev_position
+                    .lerp(target.position, f64::from(partial));
+                let height = crate::entity::living_entity_dimensions(target).height;
+                Some((
+                    *pos + glam::DVec3::Y * f64::from(height) * 0.5,
+                    *target.eye_position(partial),
+                ))
+            }
+        })
+        .flatten();
+    let eye = *e.eye_position(partial);
+    let look_at = if e.guardian.attack_target != 0 {
+        target.map(|(_, target_eye)| target_eye)
+    } else {
+        camera_eye
+    };
+    GuardianAnims {
+        spikes: e.guardian.spikes(partial),
+        tail: e.guardian.tail(partial),
+        look: look_at.map(|look_at| (eye, look_at, e.view_look(partial).as_vec().as_dvec3())),
+        beam: target.map(|(middle, _)| GuardianBeam {
+            vector: (middle - eye).as_vec3(),
+            eye_height: (eye.y - e.prev_position.lerp(e.position, f64::from(partial)).y) as f32,
+            time: e.guardian.attack_time(partial),
+            scale: e.guardian.attack_scale(e.entity_type, partial),
+        }),
+    }
+}
+
+/// `ArmedEntityRenderState`'s main arm and use clock, with the renderer's
+/// `arm_pose`.
+fn armed_anims<P>(
+    e: &crate::entity::LivingEntity,
+    alpha: f32,
+    arm_pose: P,
+) -> crate::renderer::entity_model::ArmedAnims<P> {
+    crate::renderer::entity_model::ArmedAnims {
+        arm_pose,
+        left_handed: e.left_handed,
+        ticks_using_item: e.use_item_ticks.map_or(0.0, |ticks| ticks as f32 + alpha),
     }
 }
 
@@ -7009,21 +7453,27 @@ fn sulfur_cube_extras(e: &crate::entity::LivingEntity, alpha: f32) -> EntityExtr
     }
 }
 
-/// Vanilla `AbstractCubeMobRenderer.applySizeAndSquish` plus
-/// `downscaleSlightly` (0.999 shrink + a 0.001 drop that tucks the inner body
-/// under the shell surface; vanilla's +0.001 is in flipped space = down).
+/// `AbstractCubeMobRenderer.downscaleSlightly` (0.999 shrink + a 0.001 drop
+/// that tucks the inner body under the shell surface; vanilla's +0.001 is in
+/// flipped space = down), then `applySizeAndSquish`.
 fn cube_body_transform(e: &crate::entity::LivingEntity, alpha: f32, squishes: bool) -> glam::Mat4 {
-    let squish = if squishes {
-        e.prev_squish + (e.squish - e.prev_squish) * alpha
-    } else {
-        0.0
-    };
+    glam::Mat4::from_scale(glam::Vec3::splat(0.999))
+        * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.001, 0.0))
+        * cube_size_and_squish(e, alpha, squishes)
+}
+
+/// Vanilla `SlimeRenderState.squish`: `lerp(partialTick, oSquish, squish)`.
+fn cube_squish(e: &crate::entity::LivingEntity, alpha: f32) -> f32 {
+    e.prev_squish + (e.squish - e.prev_squish) * alpha
+}
+
+/// Vanilla `AbstractCubeMobRenderer.applySizeAndSquish`.
+fn cube_size_and_squish(e: &crate::entity::LivingEntity, alpha: f32, squishes: bool) -> glam::Mat4 {
+    let squish = if squishes { cube_squish(e, alpha) } else { 0.0 };
     let size = e.slime_size as f32;
     let ss = squish / (size * 0.5 + 1.0);
     let w = 1.0 / (ss + 1.0);
-    glam::Mat4::from_scale(glam::Vec3::splat(0.999))
-        * glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.001, 0.0))
-        * glam::Mat4::from_scale(glam::Vec3::new(w * size, size / w, w * size))
+    glam::Mat4::from_scale(glam::Vec3::new(w * size, size / w, w * size))
 }
 
 /// Iron golem: `IronGolemRenderer.setupRotations` body sway, the punch /
@@ -7123,7 +7573,7 @@ fn fish_extras(e: &crate::entity::LivingEntity, alpha: f32) -> EntityExtras {
             extras.variant_index = shape as u32;
             extras.base_tint = Some(dye_color_tint(((v >> 16) & 0xFF) as u8));
             extras.overlay_tints[shape] = Some(dye_color_tint(((v >> 24) & 0xFF) as u8));
-            extras.overlay_variants = [pattern, pattern, 0, 0];
+            extras.overlay_variants = [pattern, pattern, 0, 0, 0];
         }
         _ => {}
     }
@@ -7299,6 +7749,7 @@ fn villager_like_extras(e: &crate::entity::LivingEntity, type_hat_table: &[u8; 7
             kind as u32,
             (profession as u32).saturating_sub(1),
             e.villager_level.clamp(1, 5) - 1,
+            0,
         ],
         ..Default::default()
     }
@@ -7363,9 +7814,20 @@ fn lightmap_info(game: &GameState, brightness: f32, partial_tick: f32) -> Lightm
 mod tests {
     use super::{
         MeshGate, detached_distance, has_red_overlay, scroll_wheel, section_bit, section_bits,
-        tick_block_light_flicker, ticks_to_run,
+        tick_block_light_flicker, ticks_to_run, vehicle_chain,
     };
     use crate::app::TICK_RATE;
+
+    /// The chain climbs from a rider to its root vehicle, and a loop stops
+    /// after as many steps as there are riders.
+    #[test]
+    fn vehicle_chains_climb_to_the_root() {
+        let stack = std::collections::HashMap::from([(1, 2), (2, 3)]);
+        assert_eq!(vehicle_chain(&stack, 1).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(vehicle_chain(&stack, 3).count(), 0);
+        let looped = std::collections::HashMap::from([(1, 2), (2, 1)]);
+        assert_eq!(vehicle_chain(&looped, 1).count(), 2);
+    }
 
     #[test]
     fn owed_ticks_run_and_keep_the_residual() {
@@ -7520,28 +7982,25 @@ pub(crate) fn pickup_target(
     Some(feet.lerp(eye, 0.5))
 }
 
+/// The vehicles `id` rides, nearest first, bounded against a malformed loop.
+fn vehicle_chain(vehicle_of: &HashMap<i32, i32>, mut id: i32) -> impl Iterator<Item = i32> + '_ {
+    std::iter::from_fn(move || {
+        id = *vehicle_of.get(&id)?;
+        Some(id)
+    })
+    .take(vehicle_of.len())
+}
+
 /// What a projectile can hit this tick (`canBeHitByProjectile`): every
 /// alive, pickable entity, with the vehicle it rides at the root.
 fn hit_targets(game: &GameState) -> Vec<crate::entity::non_living::HitTarget> {
     use crate::entity::non_living::HitTarget;
-    let mut vehicle_of: HashMap<i32, i32> = game
-        .vehicle_passengers
-        .iter()
-        .flat_map(|(&vehicle, riders)| riders.iter().map(move |&rider| (rider, vehicle)))
-        .collect();
+    let mut vehicle_of = game.rider_vehicles();
     if let Some(vehicle) = game.riding_vehicle_id {
         vehicle_of.insert(game.player.entity_id, vehicle);
     }
-    // `getRootVehicle`, bounded against a malformed loop.
-    let root = |mut id: i32| {
-        for _ in 0..vehicle_of.len() {
-            match vehicle_of.get(&id) {
-                Some(&vehicle) => id = vehicle,
-                None => break,
-            }
-        }
-        id
-    };
+    // `getRootVehicle`.
+    let root = |id: i32| vehicle_chain(&vehicle_of, id).last().unwrap_or(id);
     let mut targets = Vec::new();
     if !crate::player::is_spectator(game.player.game_mode) && !game.dead {
         targets.push(HitTarget {
@@ -7568,7 +8027,7 @@ fn hit_targets(game: &GameState) -> Vec<crate::entity::non_living::HitTarget> {
         }
     }
     for (id, e) in game.non_living_store.entities() {
-        if e.is_pickable() {
+        if e.can_be_hit_by_projectile() {
             targets.push(HitTarget {
                 id,
                 position: *e.position,
