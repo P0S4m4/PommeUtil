@@ -3,22 +3,26 @@
 //! The object model is deliberately independent of Pomme's renderer and input
 //! plumbing. The overlay can inspect and navigate it without owning domain data.
 
+pub mod bindings;
 pub mod modules;
 pub mod navigation;
 pub mod objects;
 
+use std::time::Instant;
+
+use bindings::{BindingEngine, BindingHintSnapshot, BindingOutcome, KeyChord};
 use navigation::NavigationState;
 use objects::ObjectModel;
 
-/// Owns Hck's current object data and path-based UI navigation state.
+/// Owns Hck's object data, navigation state, and transient binding state.
 ///
-/// Rendering, keyboard dispatch, prompts, and Pomme integration are layered on
-/// top of this state in later phases. Keeping the model and navigation together
-/// gives those layers one application-level owner without coupling either one
-/// to the renderer or Pomme's `App` type.
+/// Rendering, prompts, and Pomme input integration are layered on top of this
+/// state. The binding engine emits typed actions; it does not mutate objects
+/// or execute commands itself.
 pub struct Hck {
     objects: ObjectModel,
     navigation: NavigationState,
+    bindings: BindingEngine,
 }
 
 impl Default for Hck {
@@ -32,6 +36,7 @@ impl Hck {
         Self {
             objects: ObjectModel::new(),
             navigation: NavigationState::new(),
+            bindings: BindingEngine::new(),
         }
     }
 
@@ -49,6 +54,34 @@ impl Hck {
 
     pub fn navigation_mut(&mut self) -> &mut NavigationState {
         &mut self.navigation
+    }
+
+    pub fn bindings(&self) -> &BindingEngine {
+        &self.bindings
+    }
+
+    pub fn bindings_mut(&mut self) -> &mut BindingEngine {
+        &mut self.bindings
+    }
+
+    /// Feed a key-down event through the binding engine using the current
+    /// object selection. The returned action is a typed request; this method
+    /// does not execute it.
+    pub fn handle_binding_key(
+        &mut self,
+        chord: KeyChord,
+        repeat: bool,
+        now: Instant,
+    ) -> BindingOutcome {
+        let selected = self.navigation.selected_path().clone();
+        self.bindings
+            .handle_key(chord, repeat, &self.objects, &selected, now)
+    }
+
+    /// Return the current hint rows once the binding engine's idle timeout
+    /// has elapsed.
+    pub fn binding_hints(&self, now: Instant) -> Option<BindingHintSnapshot> {
+        self.bindings.hints(now)
     }
 
     /// Reconcile selection, viewport, and expansion state after the object
@@ -69,5 +102,11 @@ mod tests {
         let expected = ObjectPath::root().child(PathSegment::Root(RootObject::AltManager));
 
         assert_eq!(hck.navigation().selected_path(), &expected);
+    }
+
+    #[test]
+    fn binding_engine_is_owned_by_hck() {
+        let hck = Hck::new();
+        assert!(!hck.bindings().is_in_group());
     }
 }
