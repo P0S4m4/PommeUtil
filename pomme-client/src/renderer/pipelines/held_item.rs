@@ -12,15 +12,24 @@ use crate::renderer::pipelines::lightmap::Lightmap;
 use crate::renderer::rhi;
 use crate::world::block::model::{CardinalLightType, ModelInputs};
 
+// `ItemDisplayContext` ids.
+const HEAD: u8 = 5;
+const GUI: u8 = 6;
+pub const GROUND: u8 = 7;
+pub const FIXED: u8 = 8;
+const ON_SHELF: u8 = 9;
+
 pub struct HeldItemInfo {
-    /// The item, whose model JSON gives the display transforms.
-    pub name: String,
+    /// The item definition, whose model JSON gives the display transforms.
+    pub definition: String,
     /// The baked mesh this stack draws with
-    /// (`BlockRenderAssets::stack_model_key`).
+    /// (`BlockRenderAssets::resolve_item`).
     pub model: String,
     pub item_tints: Vec<u32>,
     pub has_3d_model: bool,
     pub charged_crossbow: bool,
+    /// A `ShieldItem`, which raises without the block pose's turn.
+    pub shield: bool,
 }
 
 /// One first-person hand holding an item (vanilla `submitArmWithItem` for a
@@ -51,6 +60,8 @@ pub enum UseAnim {
     Eat(EatAnim),
     /// A shield held up: its blocking display, without the swing.
     Block,
+    /// A bow drawn for `time_held` ticks, partial ones included.
+    Bow { time_held: f32 },
 }
 
 /// The inputs to vanilla `applyEatTransform`.
@@ -149,20 +160,17 @@ impl HeldItemPipeline {
         right_arm: bool,
     ) -> DisplayTransform {
         if right_arm {
-            self.display.resolve(&item.name, in_use, keys[0], default)
+            self.display
+                .resolve(&item.definition, in_use, keys[0], default)
         } else {
             self.display
-                .resolve(&item.name, in_use, keys[1], default)
+                .resolve(&item.definition, in_use, keys[1], default)
                 .mirrored()
         }
     }
 
-    /// `item_name`'s `display.fixed`; `ItemTransforms` leaves a missing one
-    /// `NO_TRANSFORM`.
-    pub fn fixed_display(&self, item_name: &str) -> DisplayTransform {
-        self.keyed_display(item_name, &["fixed"])
-    }
-
+    /// `item_name`'s display under `keys`; `ItemTransforms` leaves a missing
+    /// one `NO_TRANSFORM`.
     fn keyed_display(&self, item_name: &str, keys: DisplayKeys) -> DisplayTransform {
         self.display
             .resolve(item_name, false, keys, DisplayTransform::IDENTITY)
@@ -178,12 +186,17 @@ impl HeldItemPipeline {
                 let default = default_first_person(item.has_3d_model, right_arm);
                 self.hand_display(FIRST_PERSON_KEYS, item, false, default, right_arm)
             }
-            5 => self.keyed_display(&item.name, &["head"]),
-            6 => self.keyed_display(&item.name, &["gui"]),
-            7 => self.keyed_display(&item.name, &["ground"]),
-            8 => self.fixed_display(&item.name),
-            9 => self.keyed_display(&item.name, &["on_shelf"]),
-            _ => DisplayTransform::IDENTITY,
+            _ => {
+                let keys: DisplayKeys = match context {
+                    HEAD => &["head"],
+                    GUI => &["gui"],
+                    GROUND => &["ground"],
+                    FIXED => &["fixed"],
+                    ON_SHELF => &["on_shelf"],
+                    _ => return DisplayTransform::IDENTITY,
+                };
+                self.keyed_display(&item.definition, keys)
+            }
         }
     }
 
@@ -237,8 +250,11 @@ impl HeldItemPipeline {
             let invert = hand::arm_invert(hand.right_arm);
             let mut arm = match hand.use_anim {
                 Some(UseAnim::Eat(anim)) => eat_item_matrix(anim, invert),
-                Some(UseAnim::Block) if item.name == "shield" => item_arm_matrix(invert),
+                Some(UseAnim::Block) if item.shield => item_arm_matrix(invert),
                 Some(UseAnim::Block) => item_arm_matrix(invert) * block_matrix(invert),
+                Some(UseAnim::Bow { time_held }) => {
+                    item_arm_matrix(invert) * bow_matrix(time_held, invert)
+                }
                 None => first_person_item_matrix(hand.swing_progress, invert),
             };
             // Vanilla `submitArmWithItem`'s crossbow branch: a charged one
@@ -375,6 +391,25 @@ fn default_first_person(has_3d_model: bool, right_arm: bool) -> DisplayTransform
             scale: Vec3::splat(0.68),
         }
     }
+}
+
+/// Vanilla `case BOW`: the bow turned to draw, shaking past a tenth of full
+/// power, then pulled in and stretched with its power.
+fn bow_matrix(time_held: f32, invert: f32) -> Mat4 {
+    let pull = time_held / 20.0;
+    let power = ((pull * pull + pull * 2.0) / 3.0).min(1.0);
+    let shake = if power > 0.1 {
+        ((time_held - 0.1) * 1.3).sin() * (power - 0.1)
+    } else {
+        0.0
+    };
+    Mat4::from_translation(Vec3::new(invert * -0.2785682, 0.18344387, 0.15731531))
+        * Mat4::from_rotation_x((-13.935f32).to_radians())
+        * Mat4::from_rotation_y((invert * 35.3f32).to_radians())
+        * Mat4::from_rotation_z((invert * -9.785f32).to_radians())
+        * Mat4::from_translation(Vec3::new(0.0, shake * 0.004, power * 0.04))
+        * Mat4::from_scale(Vec3::new(1.0, 1.0, 1.0 + power * 0.2))
+        * Mat4::from_rotation_y((invert * -45.0f32).to_radians())
 }
 
 /// Vanilla `FirstPersonHandsAndItemsRenderer`'s `BLOCK` pose for an item
