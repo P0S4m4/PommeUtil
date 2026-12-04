@@ -653,6 +653,9 @@ impl InputState {
     }
 
     fn gamepad_stick(&self, x_axis: gilrs::Axis, y_axis: gilrs::Axis) -> Option<glam::Vec2> {
+        if self.binding_capture {
+            return None;
+        }
         let gamepad = self.get_active_gamepad()?;
         let value = |axis| {
             gamepad

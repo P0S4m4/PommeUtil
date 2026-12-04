@@ -5,11 +5,13 @@
 
 pub mod bindings;
 pub mod executor;
+pub mod input;
 pub mod modules;
 pub mod navigation;
 pub mod objects;
 pub mod prompts;
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use bindings::{BindingEngine, BindingHintSnapshot, BindingOutcome, KeyChord};
@@ -32,6 +34,8 @@ pub struct Hck {
     bindings: BindingEngine,
     prompts: PromptEngine,
     executor: ActionExecutor,
+    open: bool,
+    pending_external: VecDeque<ExternalActionRequest>,
 }
 
 impl Default for Hck {
@@ -48,7 +52,38 @@ impl Hck {
             bindings: BindingEngine::new(),
             prompts: PromptEngine::new(),
             executor: ActionExecutor::default(),
+            open: false,
+            pending_external: VecDeque::new(),
         }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn open(&mut self) {
+        self.open = true;
+    }
+
+    /// Close the overlay and discard transient input interactions.
+    pub fn close(&mut self) {
+        self.open = false;
+        let _ = self.prompts.cancel();
+        let _ = self.bindings.cancel();
+        self.executor.cancel_bind_capture();
+    }
+
+    pub fn toggle_open(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
+    /// Drain requests that need application-owned services.
+    pub fn take_external_requests(&mut self) -> Vec<ExternalActionRequest> {
+        self.pending_external.drain(..).collect()
     }
 
     pub fn objects(&self) -> &ObjectModel {
@@ -170,9 +205,13 @@ impl Hck {
 
         let outcome = self.handle_binding_key(chord, repeat, now);
         match outcome {
-            BindingOutcome::Action(action) => DispatchOutcome::Action(
-                self.execute_binding_action(action),
-            ),
+            BindingOutcome::Action(action) => {
+                let outcome = self.execute_binding_action(action);
+                if let ActionOutcome::External(request) = &outcome {
+                    self.pending_external.push_back(request.clone());
+                }
+                DispatchOutcome::Action(outcome)
+            }
             BindingOutcome::PassThrough {
                 direct_action: Some(action),
                 universal_argument,

@@ -606,6 +606,7 @@ pub(crate) fn focus_changed(core: &mut AppCore, phase: &mut AppPhase, focused: b
     let mut released = Vec::new();
     if !focused {
         core.menu.end_binding_capture();
+        core.hck.close();
         core.input.set_binding_capture(false);
         released = core.input.release_all();
     }
@@ -885,7 +886,54 @@ impl ApplicationHandler for App {
                 AppPhase::InGame { game, .. } => game.options_from_game && !game.dialog_open(),
                 _ => false,
             };
-        self.core.input.set_binding_capture(binding_capture);
+        self.core
+            .input
+            .set_binding_capture(binding_capture || self.core.hck.is_open());
+
+        if let WindowEvent::KeyboardInput { event, .. } = &event {
+            let chord = crate::hck::input::key_chord(event, &self.core.input);
+            if event.state.is_pressed()
+                && !event.repeat
+                && chord == Some(crate::hck::input::TOGGLE_CHORD)
+            {
+                self.core.hck.toggle_open();
+                self.core
+                    .input
+                    .set_binding_capture(binding_capture || self.core.hck.is_open());
+                return;
+            }
+
+            if self.core.hck.is_open() {
+                if event.state.is_pressed() {
+                    if let Some(chord) = chord {
+                        self.core.hck.dispatch_key(chord, event.repeat, Instant::now());
+                    }
+                    if self.core.hck.prompts().is_active()
+                        && let Some(text) = event.text.as_deref()
+                    {
+                        for character in text.chars().filter(|character| !character.is_control()) {
+                            self.core.hck.handle_prompt_text(character);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        if self.core.hck.is_open() {
+            match &event {
+                WindowEvent::MouseInput { state, button, .. } => {
+                    if self.core.hck.is_capturing_module_bind() {
+                        self.core.input.on_mouse_button(*button, *state);
+                    }
+                    return;
+                }
+                WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(_) => return,
+                _ => {}
+            }
+        }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                 self.quit(event_loop);
@@ -905,6 +953,12 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(mods) => {
                 self.core.input.set_modifiers(mods);
             }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) if self.core.hck.is_open() => {
+                for character in text.chars().filter(|character| !character.is_control()) {
+                    self.core.hck.handle_prompt_text(character);
+                }
+            }
+            WindowEvent::Ime(_) if self.core.hck.is_open() => {}
             // TODO: Migrate _fully_ to Action system
             WindowEvent::KeyboardInput { event, .. } => {
                 let key = input::key_code(&event);
@@ -1333,6 +1387,14 @@ impl ApplicationHandler for App {
                     core.input.set_menu_capture(true);
                 }
                 let should_apply_cursor_grab = core.input.update(&mut self.phase);
+                if core.hck.is_open() {
+                    let binding_presses = core.input.take_binding_presses();
+                    if core.hck.is_capturing_module_bind()
+                        && let Some(input) = binding_presses.into_iter().next()
+                    {
+                        core.hck.capture_module_bind(input);
+                    }
+                }
                 if should_apply_cursor_grab
                     && let AppPhase::InGame { gfx, game, .. } = self.phase.get_mut()
                 {
@@ -1548,6 +1610,7 @@ impl ApplicationHandler for App {
     ) {
         if let DeviceEvent::MouseMotion { delta } = event
             && !self.core.test_window
+            && !self.core.hck.is_open()
             && self.core.input.is_cursor_captured()
             && self.world_has_pointer()
         {
