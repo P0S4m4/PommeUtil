@@ -135,10 +135,12 @@ pub fn update_menu(
     // next session's atlas.
     gfx.renderer.drain_drawn_inline_objects();
 
+    let mut elements = result.elements;
+    elements.extend(crate::hck::ui::build(&core.hck, sw, sh));
     if let Err(e) = gfx.renderer.render_menu(
         &gfx.window,
         panorama.scroll(),
-        result.elements,
+        elements,
         core.input.cursor_pos(),
         core.menu.skin_preview(),
     ) {

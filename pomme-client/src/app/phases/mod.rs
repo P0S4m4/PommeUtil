@@ -292,6 +292,7 @@ pub fn draw_status(
         ) && core.input.left_just_pressed();
     }
 
+    elements.extend(crate::hck::ui::build(&core.hck, sw, sh));
     core.input.clear_just_pressed_actions();
 
     if let Err(e) = gfx

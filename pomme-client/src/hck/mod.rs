@@ -6,6 +6,7 @@
 pub mod bindings;
 pub mod executor;
 pub mod input;
+pub mod ui;
 pub mod modules;
 pub mod navigation;
 pub mod objects;

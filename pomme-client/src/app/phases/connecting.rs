@@ -140,6 +140,7 @@ fn draw_server_dialog(
     );
 
     let cursor = core.input.cursor_pos();
+    elements.extend(crate::hck::ui::build(&core.hck, sw, sh));
     if let Err(e) = gfx
         .renderer
         .render_menu(&gfx.window, panorama.scroll(), elements, cursor, None)

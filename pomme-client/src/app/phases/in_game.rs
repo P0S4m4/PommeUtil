@@ -5934,6 +5934,7 @@ pub fn update_game(
             .set_terrain_format(game.mesh_dispatcher.format());
         game.rebuild_meshes();
     }
+    elements.extend(crate::hck::ui::build(&core.hck, sw, sh));
     if let Err(e) = gfx.renderer.render_world(
         game.block_registry.render_view(),
         &gfx.window,
