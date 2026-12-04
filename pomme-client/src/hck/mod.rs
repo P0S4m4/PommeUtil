@@ -7,22 +7,25 @@ pub mod bindings;
 pub mod modules;
 pub mod navigation;
 pub mod objects;
+pub mod prompts;
 
 use std::time::Instant;
 
 use bindings::{BindingEngine, BindingHintSnapshot, BindingOutcome, KeyChord};
 use navigation::NavigationState;
 use objects::ObjectModel;
+use prompts::PromptEngine;
 
-/// Owns Hck's object data, navigation state, and transient binding state.
+/// Owns Hck's object data, navigation, binding state, and active prompt.
 ///
-/// Rendering, prompts, and Pomme input integration are layered on top of this
-/// state. The binding engine emits typed actions; it does not mutate objects
-/// or execute commands itself.
+/// Rendering and Pomme input integration are layered on top of this state.
+/// The binding and prompt engines emit typed requests; they do not mutate
+/// objects or execute commands themselves.
 pub struct Hck {
     objects: ObjectModel,
     navigation: NavigationState,
     bindings: BindingEngine,
+    prompts: PromptEngine,
 }
 
 impl Default for Hck {
@@ -37,6 +40,7 @@ impl Hck {
             objects: ObjectModel::new(),
             navigation: NavigationState::new(),
             bindings: BindingEngine::new(),
+            prompts: PromptEngine::new(),
         }
     }
 
@@ -62,6 +66,16 @@ impl Hck {
 
     pub fn bindings_mut(&mut self) -> &mut BindingEngine {
         &mut self.bindings
+    }
+
+    /// The single active typed prompt, if any. Prompt results are returned to
+    /// the caller and are not applied to the object model automatically.
+    pub fn prompts(&self) -> &PromptEngine {
+        &self.prompts
+    }
+
+    pub fn prompts_mut(&mut self) -> &mut PromptEngine {
+        &mut self.prompts
     }
 
     /// Feed a key-down event through the binding engine using the current
@@ -108,5 +122,11 @@ mod tests {
     fn binding_engine_is_owned_by_hck() {
         let hck = Hck::new();
         assert!(!hck.bindings().is_in_group());
+    }
+
+    #[test]
+    fn prompt_engine_is_owned_by_hck() {
+        let hck = Hck::new();
+        assert!(!hck.prompts().is_active());
     }
 }
