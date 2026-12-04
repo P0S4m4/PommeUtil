@@ -19,8 +19,18 @@ pub(crate) const POMME_UI_FONT: ResourceId = resource_id!("pomme:font/ui.ttf");
 pub(crate) const POMME_ICONS_FONT: ResourceId = resource_id!("pomme:font/icons.ttf");
 pub(crate) const POMME_ICON: ResourceId = resource_id!("pomme:textures/icon.png");
 pub(crate) const POMME_EDITION: ResourceId = resource_id!("pomme:gui/title/edition.png");
+const HCK_FONT_DEFINITION: ResourceId = resource_id!("hck:font/default.json");
+const HCK_FONT_TTF: ResourceId = resource_id!("hck:font/jetbrains_mono.ttf");
 
 const ENTRIES: &[(ResourceId, &[u8])] = &[
+    (
+        HCK_FONT_DEFINITION,
+        include_bytes!("../../hck/font/default.json"),
+    ),
+    (
+        HCK_FONT_TTF,
+        include_bytes!("../../hck/font/jetbrains_mono.ttf"),
+    ),
     (
         POMME_UI_FONT,
         include_bytes!("../../renderer/fonts/Montserrat-Medium.ttf"),

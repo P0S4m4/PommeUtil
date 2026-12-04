@@ -606,7 +606,6 @@ pub(crate) fn focus_changed(core: &mut AppCore, phase: &mut AppPhase, focused: b
     let mut released = Vec::new();
     if !focused {
         core.menu.end_binding_capture();
-        core.hck.close();
         core.input.set_binding_capture(false);
         released = core.input.release_all();
     }

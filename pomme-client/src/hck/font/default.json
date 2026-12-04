@@ -5,6 +5,10 @@
       "file": "hck:jetbrains_mono.ttf",
       "size": 15.0,
       "oversample": 1.0
+    },
+    {
+      "type": "reference",
+      "id": "minecraft:default"
     }
   ]
 }

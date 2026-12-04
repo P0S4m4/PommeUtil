@@ -16,7 +16,7 @@ use crate::hck::objects::{
 use super::objects::RootObject;
 
 /// Time without another key press before the current binding hints appear.
-pub const HINT_DELAY: Duration = Duration::from_millis(800);
+pub const HINT_DELAY: Duration = Duration::from_millis(500);
 
 /// Modifier state used by Hck bindings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
