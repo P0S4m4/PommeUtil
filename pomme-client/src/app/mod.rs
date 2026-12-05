@@ -79,6 +79,26 @@ pub struct App {
     chunk_bench: Option<ChunkBenchLaunch>,
 }
 
+fn apply_hck_inventory_requests(core: &mut AppCore, phase: &mut AppPhase) {
+    for stack in core.hck.take_pending_give_items() {
+        let failure = match phase {
+            AppPhase::InGame { connection, game, .. } => {
+                let selected = core.input.selected_slot().min(8);
+                let slot = crate::player::inventory::HOTBAR_START as u16 + u16::from(selected);
+                if crate::app::phases::in_game::set_creative_slot(game, connection, slot, stack) {
+                    None
+                } else {
+                    Some("Give item requires Creative mode")
+                }
+            }
+            _ => Some("Give item requires an active world"),
+        };
+        if let Some(message) = failure {
+            core.hck.set_message(message);
+        }
+    }
+}
+
 /// Where a `--chunk-bench` run is.
 #[derive(Clone, Copy)]
 enum ChunkBenchLaunch {
@@ -914,6 +934,7 @@ impl ApplicationHandler for App {
                             self.core.hck.handle_prompt_text(character);
                         }
                     }
+                    apply_hck_inventory_requests(&mut self.core, self.phase.get_mut());
                 }
                 return;
             }

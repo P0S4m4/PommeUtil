@@ -105,6 +105,20 @@ impl Hck {
         self.pending_external.drain(..).collect()
     }
 
+    /// Take inventory give requests without consuming other application requests.
+    pub fn take_pending_give_items(&mut self) -> Vec<pomme_item::ItemStack> {
+        let mut stacks = Vec::new();
+        self.pending_external.retain(|request| {
+            if let ExternalActionRequest::GiveItemToSelectedSlot { stack } = request {
+                stacks.push(stack.clone());
+                false
+            } else {
+                true
+            }
+        });
+        stacks
+    }
+
     pub fn objects(&self) -> &ObjectModel {
         &self.objects
     }
@@ -671,6 +685,24 @@ mod tests {
                 && data.component::<pomme_item::components::BlockItemStateProperties>()
                     .is_some_and(|state| state.properties == vec![("mode".to_owned(), "start".to_owned())])
         ));
+    }
+
+    #[test]
+    fn taking_give_items_preserves_other_external_requests() {
+        let mut hck = Hck::new();
+        let stack = pomme_item::ItemStack::new(pomme_registry::builtin::ItemKind::Barrier, 1);
+        hck.pending_external
+            .push_back(ExternalActionRequest::AddServer);
+        hck.pending_external
+            .push_back(ExternalActionRequest::GiveItemToSelectedSlot {
+                stack: stack.clone(),
+            });
+
+        assert_eq!(hck.take_pending_give_items(), vec![stack]);
+        assert_eq!(
+            hck.take_external_requests(),
+            vec![ExternalActionRequest::AddServer],
+        );
     }
 
 }
