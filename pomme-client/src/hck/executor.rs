@@ -404,7 +404,7 @@ fn begin_setting_prompt(
     prompts: &mut PromptEngine,
     target: &ObjectPath,
 ) -> Result<PromptId, ActionError> {
-    let (label, value, range) = match ObjectResolver.resolve(objects, target)? {
+    let (label, value, range, default) = match ObjectResolver.resolve(objects, target)? {
         ResolvedObject::Setting { module, instance, definition }
             if definition.value_kind.is_some() =>
         {
@@ -412,8 +412,8 @@ fn begin_setting_prompt(
             let value = instance
                 .setting_value(&path)
                 .ok_or(ActionError::MissingSettingValue)?;
-            let range = setting_numeric_range(module, instance.data(), &path)?;
-            (definition.name.to_owned(), value, range)
+            let (range, default) = setting_numeric_metadata(module, instance.data(), &path, value)?;
+            (definition.name.to_owned(), value, range, default)
         }
         _ => return Err(ActionError::WrongTarget),
     };
@@ -421,6 +421,9 @@ fn begin_setting_prompt(
         SettingValue::Bool(value) => Prompt::boolean(label, value),
         number => {
             let kind = number_kind(number).ok_or(ActionError::UnsupportedSettingType)?;
+            let max = range.map_or_else(|| "∞".to_owned(), |range| setting_value_text(range.max()));
+            let min = range.map_or_else(|| "−∞".to_owned(), |range| setting_value_text(range.min()));
+            let label = format!("[N][{max}>{}>{min}]", setting_value_text(default));
             Prompt::number(label, kind, number, range)?
         }
     };
@@ -447,11 +450,12 @@ fn number_kind(value: SettingValue) -> Option<NumberKind> {
     })
 }
 
-fn setting_numeric_range(
+fn setting_numeric_metadata(
     module: ModuleId,
     data: &ModuleData,
     path: &[SettingId],
-) -> Result<Option<NumericRange>, ActionError> {
+    current: SettingValue,
+) -> Result<(Option<NumericRange>, SettingValue), ActionError> {
     match (module, data, path) {
         (
             ModuleId::FullBright,
@@ -461,13 +465,47 @@ fn setting_numeric_range(
             && *setting == super::modules::render::fullbright::MULTIPLIER_SETTING =>
         {
             let range = fullbright.multiplier_range();
-            Ok(Some(NumericRange::new(
+            let range = NumericRange::new(
                 SettingValue::F32(*range.start()),
                 SettingValue::F32(*range.end()),
-            )?))
+            )?;
+            Ok((Some(range), SettingValue::F32(fullbright.multiplier_default())))
         }
-        _ => Ok(None),
+        _ => Ok((None, current)),
     }
+}
+
+fn setting_value_text(value: SettingValue) -> String {
+    match value {
+        SettingValue::Bool(value) => value.to_string(),
+        SettingValue::U8(value) => value.to_string(),
+        SettingValue::U16(value) => value.to_string(),
+        SettingValue::U32(value) => value.to_string(),
+        SettingValue::U64(value) => value.to_string(),
+        SettingValue::U128(value) => value.to_string(),
+        SettingValue::Usize(value) => value.to_string(),
+        SettingValue::I8(value) => value.to_string(),
+        SettingValue::I16(value) => value.to_string(),
+        SettingValue::I32(value) => value.to_string(),
+        SettingValue::I64(value) => value.to_string(),
+        SettingValue::I128(value) => value.to_string(),
+        SettingValue::Isize(value) => value.to_string(),
+        SettingValue::F32(value) => format_float(value),
+        SettingValue::F64(value) => format_float(value),
+    }
+}
+
+fn format_float(value: impl std::fmt::Display) -> String {
+    let mut result = format!("{value}");
+    if result.contains('.') {
+        while result.ends_with('0') {
+            result.pop();
+        }
+        if result.ends_with('.') {
+            result.pop();
+        }
+    }
+    result
 }
 
 fn apply_prompt_result(
@@ -717,16 +755,18 @@ mod tests {
         let target = multiplier_path();
         let result = execute(&mut hck, action(BindingAction::EditSetting, Some(target.clone())));
         assert!(matches!(result, ActionOutcome::PromptStarted { .. }));
+        let snapshot = hck.prompts().snapshot().unwrap();
+        assert_eq!(snapshot.label, "[N][1>1>0]");
         assert!(matches!(
-            hck.prompts().snapshot().unwrap().kind,
+            snapshot.kind,
             PromptSnapshotKind::Number { ref input, range: Some(_), .. } if input == "1"
         ));
 
         hck.handle_prompt_key(KeyChord::plain(KeyCode::Home));
         hck.handle_prompt_key(KeyChord::plain(KeyCode::Delete));
-        hck.handle_prompt_text('0');
+        hck.handle_prompt_text('a');
         hck.handle_prompt_text('.');
-        hck.handle_prompt_text('5');
+        hck.handle_prompt_text('h');
         assert_eq!(
             hck.handle_prompt_key(KeyChord::plain(KeyCode::Enter)),
             PromptDispatchOutcome::Applied { target },

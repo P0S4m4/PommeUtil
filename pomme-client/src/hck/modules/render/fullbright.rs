@@ -56,6 +56,10 @@ impl FullBright {
         *self.lightmap.multiplier.get()
     }
 
+    pub fn multiplier_default(&self) -> f32 {
+        *self.lightmap.multiplier.default_value()
+    }
+
     pub fn multiplier_range(&self) -> &std::ops::RangeInclusive<f32> {
         self.lightmap.multiplier.range()
     }

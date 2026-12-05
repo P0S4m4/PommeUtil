@@ -192,7 +192,14 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
             elements.push(rect(0.0, row_y, ACCENT_WIDTH, ROW_HEIGHT, ACCENT));
         }
 
-        let prefix = if view.has_children { "> " } else { "  " };
+        let is_open = rows
+            .get(index + 1)
+            .is_some_and(|next| next.depth > row.depth);
+        let prefix = if view.has_children {
+            if is_open { "v " } else { "> " }
+        } else {
+            "  "
+        };
         let indent = row.depth as f32 * 16.0;
         push_text(
             &mut elements,
@@ -585,8 +592,13 @@ fn push_prompt_line(
             spans.push(make_span(format!("{label}: {}", if *value { "ON" } else { "OFF" }), TEXT));
         }
         PromptSnapshotKind::Number { input, cursor, .. } => {
-            spans.push(make_span("[N] ", MUTED));
-            spans.push(make_span(format!("{label}: "), TEXT));
+            if label.starts_with("[N][") {
+                spans.push(make_span(label, MUTED));
+            } else {
+                spans.push(make_span("[N] ", MUTED));
+                spans.push(make_span(label, TEXT));
+            }
+            spans.push(make_span(": ", TEXT));
             spans.extend(input_spans(input, *cursor, true));
         }
         PromptSnapshotKind::String { input, cursor, selected_index, suggestion_count, .. } => {

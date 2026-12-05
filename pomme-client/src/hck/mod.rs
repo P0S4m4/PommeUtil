@@ -74,6 +74,7 @@ impl Hck {
 
     pub fn open(&mut self) {
         self.open = true;
+        self.bindings.begin_idle(Instant::now());
     }
 
     /// Close the overlay and discard transient input interactions.
@@ -248,7 +249,11 @@ impl Hck {
     /// to the setting path captured when that prompt opened.
     pub fn handle_prompt_key(&mut self, chord: KeyChord) -> PromptDispatchOutcome {
         let outcome = self.prompts.handle_key(chord);
-        self.executor.handle_prompt_outcome(outcome, &mut self.objects)
+        let dispatch = self.executor.handle_prompt_outcome(outcome, &mut self.objects);
+        if !self.prompts.is_active() {
+            self.bindings.begin_idle(Instant::now());
+        }
+        dispatch
     }
 
     /// Forward one Unicode text-input character to the active prompt.
@@ -257,6 +262,17 @@ impl Hck {
         if std::mem::take(&mut self.suppress_next_prompt_text) {
             return PromptOutcome::Ignored;
         }
+
+        let character = match self.prompts.snapshot().map(|snapshot| snapshot.kind) {
+            Some(crate::hck::prompts::PromptSnapshotKind::Number { .. }) => {
+                let Some(character) = numeric_prompt_character(character) else {
+                    return PromptOutcome::Ignored;
+                };
+                character
+            }
+            _ => character,
+        };
+
         self.prompts.handle_text(character)
     }
 
@@ -448,7 +464,34 @@ mod tests {
             panic!("expected number prompt");
         };
         assert_eq!(input, "1");
-        assert_eq!(hck.handle_prompt_text('5'), PromptOutcome::Pending);
+        assert_eq!(hck.handle_prompt_text('h'), PromptOutcome::Pending);
+    }
+
+    #[test]
+    fn number_prompt_uses_home_row_digits_and_ignores_digit_keys() {
+        let mut hck = Hck::new();
+        hck.prompts_mut()
+            .begin(
+                crate::hck::prompts::Prompt::number(
+                    "[N][1>1>0]",
+                    crate::hck::prompts::NumberKind::F32,
+                    crate::hck::modules::SettingValue::F32(1.0),
+                    None,
+                )
+                .unwrap(),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(hck.handle_prompt_text('1'), PromptOutcome::Ignored);
+        hck.handle_prompt_key(KeyChord::plain(winit::keyboard::KeyCode::Backspace));
+        for character in "s.kh".chars() {
+            assert_eq!(hck.handle_prompt_text(character), PromptOutcome::Pending);
+        }
+        assert!(matches!(
+            hck.prompts().snapshot().unwrap().kind,
+            crate::hck::prompts::PromptSnapshotKind::Number { ref input, .. } if input == "1.75"
+        ));
     }
 
     #[test]
@@ -500,6 +543,26 @@ mod tests {
         );
         assert_eq!(hck.message_line(), "SPC  Alt+g");
     }
+}
+
+/// Number prompts use the same home-row digit layout as universal arguments:
+/// a s d f g h j k l ; map to 0..=9. Literal digit characters are ignored.
+fn numeric_prompt_character(character: char) -> Option<char> {
+    let mapped = match character.to_ascii_lowercase() {
+        'a' => Some('0'),
+        's' => Some('1'),
+        'd' => Some('2'),
+        'f' => Some('3'),
+        'g' => Some('4'),
+        'h' => Some('5'),
+        'j' => Some('6'),
+        'k' => Some('7'),
+        'l' => Some('8'),
+        ';' => Some('9'),
+        '-' | '+' | '.' | 'e' => Some(character),
+        _ => None,
+    };
+    mapped
 }
 
 fn prompt_message(snapshot: &crate::hck::prompts::PromptSnapshot) -> String {

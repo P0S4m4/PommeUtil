@@ -878,6 +878,12 @@ impl BindingEngine {
         Self::default()
     }
 
+    /// Start the one-second idle delay for root-mode hints when the overlay opens.
+    pub fn begin_idle(&mut self, now: Instant) {
+        self.reset_transient();
+        self.last_activity = Some(now);
+    }
+
     pub fn is_in_group(&self) -> bool {
         !self.groups.is_empty()
     }
@@ -933,6 +939,9 @@ impl BindingEngine {
         if can_edit_argument {
             if let Some(operator) = universal_operator(chord) {
                 if self.universal_argument.is_none() {
+                    if self.groups.is_empty() {
+                        self.hints_visible.set(false);
+                    }
                     self.universal_argument = Some(UniversalArgument::begin(operator));
                 } else if let Some(argument) = self.universal_argument.as_mut()
                     && let Err(error) = argument.begin_operator(operator)
@@ -1045,6 +1054,7 @@ impl BindingEngine {
         } else {
             // No group is active: recognize the two roots before direct keys.
             if chord == KeyChord::alt(KeyCode::Space) {
+                self.hints_visible.set(false);
                 self.sequence.clear();
                 self.sequence.push(chord);
                 self.groups.push(ActiveGroup {
@@ -1057,6 +1067,7 @@ impl BindingEngine {
             }
 
             if chord == KeyChord::plain(KeyCode::Space) {
+                self.hints_visible.set(false);
                 self.sequence.clear();
                 self.sequence.push(chord);
                 let contextual = match ContextBindings::for_selection(model, selected) {
@@ -1119,16 +1130,71 @@ impl BindingEngine {
             });
         }
 
-        let argument = self.universal_argument.as_ref()?;
-        if !argument.is_complete() {
+        if self
+            .universal_argument
+            .as_ref()
+            .is_some_and(|argument| !argument.is_complete())
+        {
             return None;
         }
+        let argument = self
+            .universal_argument
+            .as_ref()
+            .map(|argument| format!("C-u {}", argument.expression()));
 
         self.hints_visible.set(true);
         Some(BindingHintSnapshot {
             group: "Root".to_owned(),
             sequence: Vec::new(),
             entries: vec![
+                BindingHint {
+                    key: KeyChord::plain(KeyCode::KeyI),
+                    description: "Move up",
+                    is_group: false,
+                    layer: BindingLayerKind::StaticGroup,
+                },
+                BindingHint {
+                    key: KeyChord::plain(KeyCode::KeyJ),
+                    description: "Move left",
+                    is_group: false,
+                    layer: BindingLayerKind::StaticGroup,
+                },
+                BindingHint {
+                    key: KeyChord::plain(KeyCode::KeyK),
+                    description: "Move down",
+                    is_group: false,
+                    layer: BindingLayerKind::StaticGroup,
+                },
+                BindingHint {
+                    key: KeyChord::plain(KeyCode::KeyL),
+                    description: "Move right",
+                    is_group: false,
+                    layer: BindingLayerKind::StaticGroup,
+                },
+                BindingHint {
+                    key: KeyChord::shift(KeyCode::KeyI),
+                    description: "Collapse up",
+                    is_group: false,
+                    layer: BindingLayerKind::StaticGroup,
+                },
+                BindingHint {
+                    key: KeyChord::shift(KeyCode::KeyJ),
+                    description: "Collapse left",
+                    is_group: false,
+                    layer: BindingLayerKind::StaticGroup,
+                },
+                BindingHint {
+                    key: KeyChord::shift(KeyCode::KeyK),
+                    description: "Collapse down",
+                    is_group: false,
+                    layer: BindingLayerKind::StaticGroup,
+                },
+                BindingHint {
+                    key: KeyChord::shift(KeyCode::KeyL),
+                    description: "Collapse right",
+                    is_group: false,
+                    layer: BindingLayerKind::StaticGroup,
+                },
                 BindingHint {
                     key: KeyChord::plain(KeyCode::Space),
                     description: "Context bindings",
@@ -1142,7 +1208,7 @@ impl BindingEngine {
                     layer: BindingLayerKind::StaticGroup,
                 },
             ],
-            universal_argument: Some(format!("C-u {}", argument.expression())),
+            universal_argument: argument,
         })
     }
 
@@ -1178,7 +1244,7 @@ impl BindingEngine {
         self.groups.clear();
         self.sequence.clear();
         self.universal_argument = None;
-        self.last_activity = None;
+        self.last_activity = Some(Instant::now());
         self.hints_visible.set(false);
     }
 }
@@ -1283,7 +1349,9 @@ mod tests {
         assert!(engine.hints(start + HINT_DELAY + Duration::from_secs(2)).is_some());
 
         engine.reset_transient();
-        assert!(engine.hints(start + HINT_DELAY + Duration::from_secs(3)).is_none());
+        let reset_at = engine.last_activity.unwrap();
+        assert!(engine.hints(reset_at + HINT_DELAY - Duration::from_millis(1)).is_none());
+        assert_eq!(engine.hints(reset_at + HINT_DELAY).unwrap().entries.len(), 10);
     }
 
     #[test]
@@ -1301,6 +1369,22 @@ mod tests {
         send(&mut engine, &model, &selected, KeyChord::plain(KeyCode::KeyA), digit_at);
         assert!(engine.hints(digit_at + HINT_DELAY - Duration::from_millis(1)).is_none());
         assert!(engine.hints(digit_at + HINT_DELAY).is_some());
+    }
+
+    #[test]
+    fn idle_root_hints_include_navigation_and_both_binding_roots() {
+        let mut engine = BindingEngine::new();
+        let now = Instant::now();
+        engine.begin_idle(now);
+
+        assert!(engine.hints(now + HINT_DELAY - Duration::from_millis(1)).is_none());
+        let hints = engine.hints(now + HINT_DELAY).unwrap();
+        let keys = hints.entries.iter().map(|entry| entry.key).collect::<Vec<_>>();
+        assert_eq!(keys.len(), 10);
+        assert_eq!(keys[0], KeyChord::plain(KeyCode::KeyI));
+        assert_eq!(keys[4], KeyChord::shift(KeyCode::KeyI));
+        assert_eq!(keys[8], KeyChord::plain(KeyCode::Space));
+        assert_eq!(keys[9], KeyChord::alt(KeyCode::Space));
     }
 
     #[test]
@@ -1541,9 +1625,11 @@ mod tests {
             .unwrap();
         assert_eq!(hints.group, "Root");
         assert_eq!(hints.universal_argument.as_deref(), Some("C-u 6"));
-        assert_eq!(hints.entries.len(), 2);
-        assert_eq!(hints.entries[0].key, KeyChord::plain(KeyCode::Space));
-        assert_eq!(hints.entries[1].key, KeyChord::alt(KeyCode::Space));
+        assert_eq!(hints.entries.len(), 10);
+        assert_eq!(hints.entries[0].key, KeyChord::plain(KeyCode::KeyI));
+        assert_eq!(hints.entries[4].key, KeyChord::shift(KeyCode::KeyI));
+        assert_eq!(hints.entries[8].key, KeyChord::plain(KeyCode::Space));
+        assert_eq!(hints.entries[9].key, KeyChord::alt(KeyCode::Space));
     }
 
     #[test]
