@@ -143,12 +143,20 @@ impl ActionExecutor {
         let action = resolved.action;
         let result = (|| -> Result<ActionOutcome, ActionError> {
             match action {
-            BindingAction::ZoomToggle => {
-                navigation.toggle_zoom();
+            BindingAction::ZoomIn | BindingAction::ZoomToggle => {
+                let levels = resolved
+                    .universal_argument
+                    .as_ref()
+                    .map_or(1, |argument| argument.value);
+                navigation.zoom_in(levels);
                 Ok(ActionOutcome::Applied { action })
             }
-            BindingAction::ZoomToRoot => {
-                navigation.zoom_to_root();
+            BindingAction::ZoomOut | BindingAction::ZoomToRoot => {
+                let levels = resolved
+                    .universal_argument
+                    .as_ref()
+                    .map_or(1, |argument| argument.value);
+                navigation.zoom_out(levels);
                 Ok(ActionOutcome::Applied { action })
             }
             BindingAction::ToggleModule => {

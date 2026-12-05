@@ -37,6 +37,8 @@ pub struct Hck {
     executor: ActionExecutor,
     open: bool,
     pending_external: VecDeque<ExternalActionRequest>,
+    message: String,
+    cancelled_message: Option<String>,
 }
 
 impl Default for Hck {
@@ -55,6 +57,8 @@ impl Hck {
             executor: ActionExecutor::default(),
             open: false,
             pending_external: VecDeque::new(),
+            message: String::new(),
+            cancelled_message: None,
         }
     }
 
@@ -72,6 +76,8 @@ impl Hck {
         let _ = self.prompts.cancel();
         let _ = self.bindings.cancel();
         self.executor.cancel_bind_capture();
+        self.message.clear();
+        self.cancelled_message = None;
     }
 
     pub fn toggle_open(&mut self) {
@@ -109,6 +115,51 @@ impl Hck {
 
     pub fn bindings_mut(&mut self) -> &mut BindingEngine {
         &mut self.bindings
+    }
+
+    /// Set the ordinary message shown in the minibuffer when no interaction
+    /// is active. It remains visible until explicitly cleared or Alt+g flushes it.
+    pub fn set_message(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.cancelled_message = None;
+    }
+
+    pub fn clear_message(&mut self) {
+        self.message.clear();
+        self.cancelled_message = None;
+    }
+
+    /// Content for the bottom minibuffer row. Interactive input takes
+    /// precedence over ordinary messages; cancelled input is preserved with
+    /// the `Alt+g` prefix until the next key or a second `Alt+g`.
+    pub fn message_line(&self) -> String {
+        if let Some(message) = &self.cancelled_message {
+            return message.clone();
+        }
+        self.interaction_message()
+            .unwrap_or_else(|| self.message.clone())
+    }
+
+    fn interaction_message(&self) -> Option<String> {
+        if let Some(snapshot) = self.prompts.snapshot() {
+            return Some(prompt_message(&snapshot));
+        }
+
+        if self.executor.is_capturing_bind() {
+            return Some("Press a key, mouse button, or controller button".to_owned());
+        }
+
+        let mut parts = self
+            .bindings
+            .sequence()
+            .iter()
+            .map(|chord| chord.label())
+            .collect::<Vec<_>>();
+        if let Some(argument) = self.bindings.universal_argument() {
+            parts.push(argument.display());
+        }
+
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 
     /// The single active typed prompt, if any. A committed setting prompt is
@@ -182,35 +233,74 @@ impl Hck {
     /// Unified Hck key dispatcher. Prompts and bind capture take precedence
     /// over normal bindings; direct IJKL actions update object navigation.
     pub fn dispatch_key(&mut self, chord: KeyChord, repeat: bool, now: Instant) -> DispatchOutcome {
+        let cancel_chord = KeyChord::alt(winit::keyboard::KeyCode::KeyG);
+        if chord == cancel_chord && !repeat {
+            // A second Alt+g clears the preserved cancellation line.
+            if self.cancelled_message.take().is_some() {
+                self.message.clear();
+                return DispatchOutcome::PassThrough;
+            }
+
+            let previous = self.interaction_message();
+            self.message.clear();
+            self.cancelled_message = previous.map(|line| format!("Alt+g  {line}"));
+
+            if self.prompts.is_active() {
+                let outcome = self.prompts.cancel();
+                let _ = self.bindings.cancel();
+                self.executor.cancel_bind_capture();
+                return DispatchOutcome::Prompt(PromptDispatchOutcome::Input(outcome));
+            }
+
+            if self.executor.is_capturing_bind() {
+                self.executor.cancel_bind_capture();
+                let _ = self.bindings.cancel();
+                return DispatchOutcome::BindCaptureCancelled;
+            }
+
+            return DispatchOutcome::Binding(self.bindings.cancel());
+        }
+
+        // Any subsequent input acknowledges and clears the previous
+        // cancellation line before starting a new interaction.
+        self.cancelled_message = None;
+
         if self.prompts.is_active() {
             return DispatchOutcome::Prompt(self.handle_prompt_key(chord));
         }
 
         if self.executor.is_capturing_bind() {
-            if chord == KeyChord::plain(winit::keyboard::KeyCode::Escape)
-                || chord == KeyChord::alt(winit::keyboard::KeyCode::KeyG)
-            {
+            if chord == KeyChord::plain(winit::keyboard::KeyCode::Escape) {
                 self.executor.cancel_bind_capture();
+                self.message.clear();
                 return DispatchOutcome::BindCaptureCancelled;
             }
             if repeat || chord.modifiers != bindings::KeyModifiers::NONE {
                 return DispatchOutcome::Binding(BindingOutcome::Pending);
             }
-            return DispatchOutcome::Action(
-                self.executor.capture_input(
-                    crate::app::input::InputKey::Keyboard(chord.key),
-                    &mut self.objects,
-                ),
+            let outcome = self.executor.capture_input(
+                crate::app::input::InputKey::Keyboard(chord.key),
+                &mut self.objects,
             );
+            self.message.clear();
+            return DispatchOutcome::Action(outcome);
         }
 
         let outcome = self.handle_binding_key(chord, repeat, now);
         match outcome {
+            BindingOutcome::Pending => {
+                self.message.clear();
+                DispatchOutcome::Binding(BindingOutcome::Pending)
+            }
             BindingOutcome::Action(action) => {
                 let outcome = self.execute_binding_action(action);
                 if let ActionOutcome::External(request) = &outcome {
                     self.pending_external.push_back(request.clone());
                 }
+                self.message = match &outcome {
+                    ActionOutcome::Failed(error) => format!("{error:?}"),
+                    _ => String::new(),
+                };
                 DispatchOutcome::Action(outcome)
             }
             BindingOutcome::PassThrough {
@@ -227,6 +317,22 @@ impl Hck {
             },
             BindingOutcome::PassThrough { direct_action: None, .. } => {
                 DispatchOutcome::PassThrough
+            }
+            BindingOutcome::Unbound { key, group } => {
+                self.message = format!("No binding for {} in {group}", key.label());
+                DispatchOutcome::Binding(BindingOutcome::Unbound { key, group })
+            }
+            BindingOutcome::InvalidArgument(error) => {
+                self.message = format!("Invalid universal argument: {error:?}");
+                DispatchOutcome::Binding(BindingOutcome::InvalidArgument(error))
+            }
+            BindingOutcome::StaleTarget => {
+                self.message = "Object is no longer available".to_owned();
+                DispatchOutcome::Binding(BindingOutcome::StaleTarget)
+            }
+            BindingOutcome::BuildError(error) => {
+                self.message = format!("Binding error: {error:?}");
+                DispatchOutcome::Binding(BindingOutcome::BuildError(error))
             }
             other => DispatchOutcome::Binding(other),
         }
@@ -263,4 +369,110 @@ mod tests {
         let hck = Hck::new();
         assert!(!hck.prompts().is_active());
     }
+
+    #[test]
+    fn alt_g_cancels_prompt_and_preserves_its_minibuffer_line() {
+        let mut hck = Hck::new();
+        hck.prompts_mut()
+            .begin(
+                crate::hck::prompts::Prompt::string(
+                    "Player",
+                    "Steve",
+                    crate::hck::prompts::StringRules::default(),
+                ),
+                None,
+            )
+            .unwrap();
+
+        hck.dispatch_key(
+            KeyChord::alt(winit::keyboard::KeyCode::KeyG),
+            false,
+            Instant::now(),
+        );
+
+        assert!(!hck.prompts().is_active());
+        assert_eq!(hck.message_line(), "Alt+g  [S][CFM] Player: Steve|");
+    }
+
+    #[test]
+    fn alt_g_flushes_an_ordinary_message() {
+        let mut hck = Hck::new();
+        hck.set_message("Setting updated");
+        hck.dispatch_key(
+            KeyChord::alt(winit::keyboard::KeyCode::KeyG),
+            false,
+            Instant::now(),
+        );
+        assert!(hck.message_line().is_empty());
+    }
+
+    #[test]
+    fn binding_prefix_is_shown_and_preserved_when_cancelled() {
+        let mut hck = Hck::new();
+        let now = Instant::now();
+        hck.dispatch_key(KeyChord::plain(winit::keyboard::KeyCode::Space), false, now);
+        assert_eq!(hck.message_line(), "SPC");
+        hck.dispatch_key(
+            KeyChord::alt(winit::keyboard::KeyCode::KeyG),
+            false,
+            now,
+        );
+        assert_eq!(hck.message_line(), "Alt+g  SPC");
+    }
+}
+
+fn prompt_message(snapshot: &crate::hck::prompts::PromptSnapshot) -> String {
+    let mut line = match &snapshot.kind {
+        crate::hck::prompts::PromptSnapshotKind::Boolean { value } => {
+            format!("[B] {}: {value}", snapshot.label)
+        }
+        crate::hck::prompts::PromptSnapshotKind::Number { input, cursor, .. } => {
+            format!("[N] {}: {}", snapshot.label, prompt_input_with_cursor(input, *cursor))
+        }
+        crate::hck::prompts::PromptSnapshotKind::String {
+            input,
+            cursor,
+            selected_index,
+            suggestion_count,
+            ..
+        } => {
+            let counter = if *suggestion_count > 0 {
+                format!("[{selected_index}/{suggestion_count}]")
+            } else {
+                String::new()
+            };
+            format!(
+                "[S][CFM]{counter} {}: {}",
+                snapshot.label,
+                prompt_input_with_cursor(input, *cursor)
+            )
+        }
+        crate::hck::prompts::PromptSnapshotKind::Choice {
+            selected_index,
+            options,
+            ..
+        } => {
+            format!("[C][{}/{}] {}", *selected_index + 1, options.len(), snapshot.label)
+        }
+    };
+    if let Some(error) = snapshot.error {
+        line.push_str(&format!("  ({error:?})"));
+    }
+    line
+}
+
+fn prompt_input_with_cursor(input: &str, cursor: usize) -> String {
+    let mut output = String::with_capacity(input.len() + 1);
+    let mut inserted = false;
+    for (index, character) in input.chars().enumerate() {
+        if index == cursor {
+            output.push('|');
+            inserted = true;
+        }
+        output.push(character);
+    }
+    if !inserted {
+        output.push('|');
+    }
+    output
 }

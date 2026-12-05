@@ -117,12 +117,6 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
         hck.binding_hints(Instant::now())
             .map(|snapshot| {
                 let mut hints = Vec::new();
-                if let Some(argument) = snapshot.universal_argument {
-                    hints.push(HintDisplay {
-                        key: argument,
-                        name: String::new(),
-                    });
-                }
                 hints.extend(snapshot.entries.into_iter().map(|entry| HintDisplay {
                     key: entry.key.label(),
                     name: entry.description.to_owned(),
@@ -336,24 +330,25 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
                 PROMPT_ERROR,
             );
         }
-    } else if binding_capture {
-        push_text(
-            &mut elements,
-            HORIZONTAL_PADDING,
-            line_text_y(message_y),
-            "Press a key, mouse button, or controller button".to_owned(),
-            FONT_SCALE,
-            TEXT,
-        );
     } else {
-        push_text(
-            &mut elements,
-            HORIZONTAL_PADDING,
-            line_text_y(message_y),
-            "ALT+TAB CLOSE".to_owned(),
-            FONT_SCALE,
-            MUTED,
-        );
+        let message = hck.message_line();
+        if !message.is_empty() {
+            let color = if message.starts_with("Alt+g  ") {
+                PROMPT_MINUS
+            } else if binding_capture {
+                TEXT
+            } else {
+                MUTED
+            };
+            push_text(
+                &mut elements,
+                HORIZONTAL_PADDING,
+                line_text_y(message_y),
+                message,
+                FONT_SCALE,
+                color,
+            );
+        }
     }
 
     elements

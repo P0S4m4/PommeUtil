@@ -14,6 +14,23 @@ pub const TOGGLE_CHORD: KeyChord = KeyChord::alt(KeyCode::Tab);
 /// keyboard layout and IME input remain independent from physical bindings.
 pub fn key_chord(event: &KeyEvent, input: &InputState) -> Option<KeyChord> {
     let key = input::key_code(event)?;
+
+    // Modifier-only events update the modifier state for the next real key;
+    // they must not be resolved as standalone Hck bindings.
+    if matches!(
+        key,
+        KeyCode::AltLeft
+            | KeyCode::AltRight
+            | KeyCode::ShiftLeft
+            | KeyCode::ShiftRight
+            | KeyCode::ControlLeft
+            | KeyCode::ControlRight
+            | KeyCode::SuperLeft
+            | KeyCode::SuperRight
+    ) {
+        return None;
+    }
+
     let modifiers = input.key_mods();
 
     Some(KeyChord::new(

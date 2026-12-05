@@ -32,6 +32,8 @@ pub struct NavigationState {
     viewport_root: ObjectPath,
     expanded: HashSet<ObjectPath>,
     scroll_offset: usize,
+    /// Viewport roots visited before each zoom-in operation.
+    zoom_history: Vec<ObjectPath>,
 }
 
 impl Default for NavigationState {
@@ -41,6 +43,7 @@ impl Default for NavigationState {
             viewport_root: ObjectPath::root(),
             expanded: HashSet::new(),
             scroll_offset: 0,
+            zoom_history: Vec::new(),
         }
     }
 }
@@ -80,6 +83,7 @@ impl NavigationState {
 
         if !path.is_at_or_below(&self.viewport_root) {
             self.viewport_root = ObjectPath::root();
+            self.zoom_history.clear();
         }
 
         self.selected_path = path;
@@ -150,23 +154,67 @@ impl NavigationState {
         Ok(true)
     }
 
-    /// Zoom to the selected path, or one level out when already zoomed to it.
-    /// Selection is never changed by zooming.
-    pub fn toggle_zoom(&mut self) {
-        if self.selected_path == self.viewport_root {
-            self.viewport_root = self
-                .viewport_root
-                .parent()
-                .unwrap_or_else(ObjectPath::root);
-        } else {
-            self.viewport_root = self.selected_path.clone();
+    /// Zoom into the selected path. A universal argument controls how many
+    /// path levels are recorded, so the same argument to `zoom_out` reverses
+    /// the operation. With the default argument of one, zoom-out restores
+    /// the exact viewport that was visible before zooming.
+    pub fn zoom_in(&mut self, levels: u32) -> bool {
+        if levels == 0
+            || self.selected_path == self.viewport_root
+            || !self.selected_path.is_at_or_below(&self.viewport_root)
+        {
+            return false;
         }
+
+        let current_depth = self.viewport_root.len();
+        let target_depth = self.selected_path.len();
+        let depth_delta = target_depth.saturating_sub(current_depth);
+        let levels = (levels as usize).min(depth_delta);
+        if levels == 0 {
+            return false;
+        }
+
+        self.zoom_history.push(self.viewport_root.clone());
+        for offset in 1..levels {
+            if let Some(ancestor) = self.selected_path.prefix(current_depth + offset) {
+                self.zoom_history.push(ancestor);
+            }
+        }
+
+        self.viewport_root = self.selected_path.clone();
         self.scroll_offset = 0;
+        true
+    }
+
+    /// Return to a previously visited viewport. When no zoom history exists,
+    /// leave zoom mode directly instead of stopping at an unvisited parent.
+    pub fn zoom_out(&mut self, levels: u32) -> bool {
+        if levels == 0 {
+            return false;
+        }
+
+        let mut changed = false;
+        for _ in 0..levels {
+            if let Some(previous) = self.zoom_history.pop() {
+                self.viewport_root = previous;
+                changed = true;
+            } else if !self.viewport_root.is_root() {
+                self.viewport_root = ObjectPath::root();
+                changed = true;
+                break;
+            } else {
+                break;
+            }
+        }
+
+        self.scroll_offset = 0;
+        changed
     }
 
     /// Restore the full application tree without changing the selection.
     pub fn zoom_to_root(&mut self) {
         self.viewport_root = ObjectPath::root();
+        self.zoom_history.clear();
         self.scroll_offset = 0;
     }
 
@@ -192,6 +240,7 @@ impl NavigationState {
 
         if !self.selected_path.is_at_or_below(&self.viewport_root) {
             self.viewport_root = ObjectPath::root();
+            self.zoom_history.clear();
         }
 
         self.expanded.retain(|path| {
@@ -201,6 +250,9 @@ impl NavigationState {
         });
 
         let _ = self.expand_selected_ancestors(model);
+        self.zoom_history.retain(|path| {
+            path.is_root() || ObjectResolver.resolve(model, path).is_ok()
+        });
     }
 
     /// Build the visible tree projection. The viewport root itself is shown
@@ -286,13 +338,46 @@ mod tests {
         let mut navigation = NavigationState::new();
 
         navigation.select(&model, selected.clone()).unwrap();
-        navigation.toggle_zoom();
+        assert!(navigation.zoom_in(1));
 
         assert_eq!(navigation.selected_path(), &selected);
         assert_eq!(navigation.viewport_root(), &selected);
 
-        navigation.toggle_zoom();
+        assert!(navigation.zoom_out(1));
         assert_eq!(navigation.selected_path(), &selected);
+        assert!(navigation.viewport_root().is_root());
+    }
+
+    #[test]
+    fn zoom_out_restores_the_exact_previous_viewport() {
+        let model = ObjectModel::new();
+        let selected = ObjectPath::from_segments(vec![
+            PathSegment::Root(RootObject::Modules),
+            PathSegment::ModuleCategory(crate::hck::modules::ModuleCategory::Render),
+        ]);
+        let mut navigation = NavigationState::new();
+        navigation.select(&model, selected.clone()).unwrap();
+
+        assert!(navigation.zoom_in(1));
+        assert_eq!(navigation.viewport_root(), &selected);
+        assert!(navigation.zoom_out(1));
+        assert!(navigation.viewport_root().is_root());
+    }
+
+    #[test]
+    fn zoom_out_argument_unwinds_multiple_saved_levels() {
+        let model = ObjectModel::new();
+        let selected = ObjectPath::from_segments(vec![
+            PathSegment::Root(RootObject::Modules),
+            PathSegment::ModuleCategory(crate::hck::modules::ModuleCategory::Render),
+            PathSegment::Module(crate::hck::modules::ModuleId::FullBright),
+        ]);
+        let mut navigation = NavigationState::new();
+        navigation.select(&model, selected.clone()).unwrap();
+
+        assert!(navigation.zoom_in(2));
+        assert_eq!(navigation.viewport_root(), &selected);
+        assert!(navigation.zoom_out(2));
         assert!(navigation.viewport_root().is_root());
     }
 

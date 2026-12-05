@@ -146,6 +146,11 @@ fn key_label(key: KeyCode) -> &'static str {
 /// closure. The selected target and optional universal argument accompany it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BindingAction {
+    /// Zoom into the selected object.
+    ZoomIn,
+    /// Zoom out through the saved viewport history.
+    ZoomOut,
+    /// Compatibility actions retained for existing callers.
     ZoomToggle,
     ZoomToRoot,
 
@@ -270,8 +275,8 @@ impl BindingEntry {
 
 static GLOBAL_VIEW_ENTRIES: &[BindingEntry] = &[BindingEntry::action(
     KeyChord::plain(KeyCode::KeyZ),
-    "Toggle zoom",
-    BindingAction::ZoomToggle,
+    "Zoom in",
+    BindingAction::ZoomIn,
 )];
 
 static GLOBAL_VIEW_GROUP: BindingGroup =
@@ -283,13 +288,13 @@ pub static GLOBAL_BINDINGS: BindingGroup = BindingGroup::new(
     &[
         BindingEntry::action(
             KeyChord::plain(KeyCode::KeyZ),
-            "Toggle zoom",
-            BindingAction::ZoomToggle,
+            "Zoom in",
+            BindingAction::ZoomIn,
         ),
         BindingEntry::action(
             KeyChord::shift(KeyCode::KeyZ),
-            "Zoom to root",
-            BindingAction::ZoomToRoot,
+            "Zoom out",
+            BindingAction::ZoomOut,
         ),
         BindingEntry::group(
             KeyChord::plain(KeyCode::KeyV),
@@ -710,6 +715,27 @@ impl UniversalArgument {
             expression.push_str(&digit.to_string());
         }
         expression
+    }
+
+    /// Minibuffer representation of the universal argument being entered.
+    pub fn display(&self) -> String {
+        let expression = self.expression();
+        let mut display = String::from("C-u");
+        if !expression.is_empty() {
+            display.push(' ');
+            display.push_str(&expression);
+        }
+        if let Some(operator) = self.pending_operator {
+            if self.terms.is_empty() {
+                display.push(' ');
+            }
+            display.push(match operator {
+                UniversalOperator::Add => '+',
+                UniversalOperator::Multiply => '*',
+            });
+            display.push('_');
+        }
+        display
     }
 
     pub fn value(&self) -> Result<u32, UniversalArgumentError> {
@@ -1238,7 +1264,7 @@ mod tests {
                 now + Duration::from_millis(1),
             ),
             BindingOutcome::Action(ResolvedAction {
-                action: BindingAction::ZoomToRoot,
+                action: BindingAction::ZoomOut,
                 target: None,
                 universal_argument: None,
             }),
@@ -1417,7 +1443,7 @@ mod tests {
                 now + Duration::from_millis(3),
             ),
             BindingOutcome::Action(ResolvedAction {
-                action: BindingAction::ZoomToggle,
+                action: BindingAction::ZoomIn,
                 target: None,
                 universal_argument: Some(UniversalArgumentValue {
                     value: 6,
