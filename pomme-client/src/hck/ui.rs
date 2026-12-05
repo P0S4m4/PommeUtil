@@ -52,6 +52,23 @@ struct HintDisplay {
     name: String,
 }
 
+#[derive(Clone)]
+struct HintCell {
+    item: Option<HintDisplay>,
+    key_width: usize,
+    width_chars: usize,
+}
+
+#[derive(Clone, Default)]
+struct HintLine {
+    cells: Vec<HintCell>,
+}
+
+#[derive(Clone, Default)]
+struct HintLayout {
+    lines: Vec<HintLine>,
+}
+
 /// Builds the full-screen Hck overlay. Hck uses its own scale and ignores the
 /// Minecraft GUI scale, as the archived overlay did.
 pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
@@ -128,22 +145,16 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
             })
             .unwrap_or_default()
     };
-    // Keep the hint panel to roughly two-thirds of the screen. Bindings that
-    // do not fit move to a separate row instead of stretching across the UI.
+    // Keep hint text within roughly two-thirds of the screen. Long root-style
+    // lists use paired columns; short groups remain compact and inline.
     let hint_panel_width = screen_w * (2.0 / 3.0);
-    let hint_key_width = hint_items
-        .iter()
-        .map(|hint| hint.key.chars().count())
-        .max()
-        .unwrap_or(0);
-    let hint_rows = wrap_binding_hints(
+    let hint_layout = layout_binding_hints(
         &hint_items,
         hint_panel_width - HORIZONTAL_PADDING * 2.0,
-        hint_key_width,
     );
-    let hint_height = hint_rows.len() as f32 * LINE_HEIGHT;
+    let hint_height = hint_layout.lines.len() as f32 * LINE_HEIGHT;
     let hint_y = message_y - UI_GAP - hint_height;
-    let status_y = if hint_rows.is_empty() {
+    let status_y = if hint_layout.lines.is_empty() {
         message_y - UI_GAP - STATUS_HEIGHT
     } else {
         hint_y - UI_GAP - STATUS_HEIGHT
@@ -278,18 +289,26 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
         VALUE,
     );
 
-    // Hint text is wrapped within two-thirds of the screen, while each row's
-    // background spans the full overlay width. Rows touch without a pixel gap.
-    for (row_index, row) in hint_rows.iter().enumerate() {
+    // Hint text uses compact cells or aligned key/description columns, while
+    // each row's background spans the full overlay width. Rows touch directly.
+    for (row_index, row) in hint_layout.lines.iter().enumerate() {
         let row_y = hint_y + row_index as f32 * LINE_HEIGHT;
         elements.push(rect(0.0, row_y, screen_w, LINE_HEIGHT, STATUS_BG));
         let mut spans = Vec::new();
-        for (key, name) in row {
-            spans.push(make_span(format!("{key:<hint_key_width$}"), ACCENT));
-            if !name.is_empty() {
-                spans.push(make_span(format!(" {name}"), TEXT));
+        for (cell_index, cell) in row.cells.iter().enumerate() {
+            if let Some(item) = &cell.item {
+                let key = padded_hint_key(cell).unwrap_or_default();
+                spans.push(make_span(key, ACCENT));
+                if !item.name.is_empty() {
+                    spans.push(make_span(format!(" {}", item.name), TEXT));
+                }
             }
-            spans.push(make_span("    ", MUTED));
+
+            let trailing = cell_padding(cell)
+                + if cell_index + 1 < row.cells.len() { 2 } else { 0 };
+            if trailing > 0 {
+                spans.push(make_span(" ".repeat(trailing), MUTED));
+            }
         }
         push_spans(&mut elements, HORIZONTAL_PADDING, line_text_y(row_y), spans);
     }
@@ -538,33 +557,159 @@ fn format_float(value: impl std::fmt::Display) -> String {
     result
 }
 
-fn wrap_binding_hints(
-    bindings: &[HintDisplay],
-    max_width: f32,
-    key_width: usize,
-) -> Vec<Vec<(String, String)>> {
+fn layout_binding_hints(bindings: &[HintDisplay], max_width: f32) -> HintLayout {
     if bindings.is_empty() {
-        return Vec::new();
+        return HintLayout::default();
     }
+
     let char_width = FONT_RASTER_SIZE * FONT_ADVANCE_RATIO;
     let max_chars = (max_width.max(char_width) / char_width).floor() as usize;
-    let key_column_width = key_width + 1;
-    let mut rows = Vec::new();
-    let mut current = Vec::new();
-    let mut current_chars = 0usize;
-    for binding in bindings {
-        let characters = key_column_width + binding.name.chars().count() + 4;
-        if !current.is_empty() && current_chars + characters > max_chars {
-            rows.push(std::mem::take(&mut current));
-            current_chars = 0;
+
+    // A large set with modifier variants is easier to scan as paired columns:
+    // e.g. `k` above `SHIFT+k`. Small groups such as ALT+SPC stay inline.
+    if bindings.len() >= 6 {
+        let pairs = pair_hint_bindings(bindings);
+        if pairs.iter().any(|pair| pair.len() > 1) {
+            return layout_paired_hints(&pairs, max_chars);
         }
-        current.push((binding.key.clone(), binding.name.clone()));
-        current_chars += characters;
+    }
+
+    layout_compact_hints(bindings, max_chars)
+}
+
+fn hint_base_key(key: &str) -> &str {
+    key.rsplit('+').next().unwrap_or(key)
+}
+
+fn pair_hint_bindings(bindings: &[HintDisplay]) -> Vec<Vec<HintDisplay>> {
+    let mut pairs: Vec<(String, Vec<HintDisplay>)> = Vec::new();
+    for binding in bindings {
+        let base = hint_base_key(&binding.key).to_owned();
+        if let Some((_, items)) = pairs.iter_mut().find(|(key, _)| key.as_str() == base.as_str()) {
+            items.push(binding.clone());
+        } else {
+            pairs.push((base, vec![binding.clone()]));
+        }
+    }
+
+    pairs
+        .into_iter()
+        .map(|(_, mut items)| {
+            // Prefer the unmodified key on the first line, then its modified
+            // variants (SHIFT+k, ALT+SPC, etc.) on following lines.
+            items.sort_by_key(|item| item.key.contains('+'));
+            items
+        })
+        .collect()
+}
+
+fn layout_paired_hints(pairs: &[Vec<HintDisplay>], max_chars: usize) -> HintLayout {
+    let columns = pairs
+        .iter()
+        .map(|items| {
+            let key_width = items
+                .iter()
+                .map(|item| item.key.chars().count())
+                .max()
+                .unwrap_or(0);
+            let width_chars = items
+                .iter()
+                .map(|item| key_width + 1 + item.name.chars().count())
+                .max()
+                .unwrap_or(key_width + 1);
+            (items, key_width, width_chars)
+        })
+        .collect::<Vec<_>>();
+
+    let row_count = columns
+        .iter()
+        .map(|(items, _, _)| items.len())
+        .max()
+        .unwrap_or(1);
+    let mut bands: Vec<Vec<usize>> = Vec::new();
+    let mut current = Vec::new();
+    let mut current_width = 0usize;
+
+    for (index, (_, _, width_chars)) in columns.iter().enumerate() {
+        let addition = *width_chars + if current.is_empty() { 0 } else { 2 };
+        if !current.is_empty() && current_width + addition > max_chars {
+            bands.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        current_width += *width_chars + if current.is_empty() { 0 } else { 2 };
+        current.push(index);
     }
     if !current.is_empty() {
-        rows.push(current);
+        bands.push(current);
     }
-    rows
+
+    let mut layout = HintLayout::default();
+    for band in bands {
+        for row_index in 0..row_count {
+            let cells = band
+                .iter()
+                .map(|column_index| {
+                    let (items, key_width, width_chars) = columns[*column_index];
+                    HintCell {
+                        item: items.get(row_index).cloned(),
+                        key_width,
+                        width_chars,
+                    }
+                })
+                .collect();
+            layout.lines.push(HintLine { cells });
+        }
+    }
+
+    layout
+}
+
+fn layout_compact_hints(bindings: &[HintDisplay], max_chars: usize) -> HintLayout {
+    let mut layout = HintLayout::default();
+    let mut current = Vec::new();
+    let mut current_width = 0usize;
+
+    for binding in bindings {
+        let width_chars = binding.key.chars().count() + 1 + binding.name.chars().count();
+        let addition = width_chars + if current.is_empty() { 0 } else { 2 };
+        if !current.is_empty() && current_width + addition > max_chars {
+            layout.lines.push(HintLine {
+                cells: std::mem::take(&mut current),
+            });
+            current_width = 0;
+        }
+
+        current_width += width_chars + if current.is_empty() { 0 } else { 2 };
+        current.push(HintCell {
+            item: Some(binding.clone()),
+            key_width: 0,
+            width_chars,
+        });
+    }
+
+    if !current.is_empty() {
+        layout.lines.push(HintLine { cells: current });
+    }
+    layout
+}
+
+fn padded_hint_key(cell: &HintCell) -> Option<String> {
+    let item = cell.item.as_ref()?;
+    let key = item.key.as_str();
+    Some(if cell.key_width == 0 {
+        key.to_owned()
+    } else {
+        format!("{key:>width$}", width = cell.key_width)
+    })
+}
+
+fn cell_padding(cell: &HintCell) -> usize {
+    let Some(item) = &cell.item else {
+        return cell.width_chars;
+    };
+    let key_width = cell.key_width.max(item.key.chars().count());
+    let rendered_width = key_width + 1 + item.name.chars().count();
+    cell.width_chars.saturating_sub(rendered_width)
 }
 
 fn prompt_suggestions(kind: &PromptSnapshotKind) -> Vec<PromptSuggestion> {
@@ -665,4 +810,60 @@ fn input_spans(input: &str, cursor: usize, numeric: bool) -> Vec<TextSpan> {
 
 fn prompt_error_text(error: PromptError) -> String {
     format!("{error:?}")
+}
+
+
+#[cfg(test)]
+mod hint_layout_tests {
+    use super::*;
+
+    fn hint(key: &str, name: &str) -> HintDisplay {
+        HintDisplay {
+            key: key.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn modifier_pairs_align_keys_and_descriptions_in_columns() {
+        let bindings = vec![
+            hint("k", "Move Up"),
+            hint("j", "Move Left"),
+            hint("SHIFT+k", "Collapse Down"),
+            hint("SHIFT+j", "Collapse Left"),
+            hint("l", "Move Right"),
+            hint("SHIFT+l", "Collapse Right"),
+        ];
+
+        let layout = layout_binding_hints(&bindings, 1000.0);
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!(layout.lines[0].cells.len(), 3);
+        assert_eq!(layout.lines[1].cells.len(), 3);
+
+        assert_eq!(padded_hint_key(&layout.lines[0].cells[0]).as_deref(), Some("      k"));
+        assert_eq!(padded_hint_key(&layout.lines[1].cells[0]).as_deref(), Some("SHIFT+k"));
+        assert_eq!(padded_hint_key(&layout.lines[0].cells[1]).as_deref(), Some("      j"));
+        assert_eq!(padded_hint_key(&layout.lines[1].cells[1]).as_deref(), Some("SHIFT+j"));
+        assert_eq!(
+            layout.lines[0].cells[0].width_chars,
+            layout.lines[1].cells[0].width_chars,
+        );
+    }
+
+    #[test]
+    fn short_alt_space_hints_remain_compact_without_global_key_padding() {
+        let bindings = vec![
+            hint("z", "Zoom in"),
+            hint("SHIFT+z", "Zoom out"),
+            hint("v", "View Commands"),
+        ];
+
+        let layout = layout_binding_hints(&bindings, 1000.0);
+        assert_eq!(layout.lines.len(), 1);
+        assert_eq!(layout.lines[0].cells.len(), 3);
+        assert_eq!(padded_hint_key(&layout.lines[0].cells[0]).as_deref(), Some("z"));
+        assert_eq!(padded_hint_key(&layout.lines[0].cells[1]).as_deref(), Some("SHIFT+z"));
+        assert_eq!(padded_hint_key(&layout.lines[0].cells[2]).as_deref(), Some("v"));
+        assert!(layout.lines[0].cells.iter().all(|cell| cell.key_width == 0));
+    }
 }
