@@ -175,6 +175,8 @@ pub enum BindingAction {
     ConnectServer,
     EditObject,
     RemoveObject,
+    GiveItem,
+    GiveSpecialItem,
 }
 
 /// One node in a binding tree: either an action or another group.
@@ -274,11 +276,34 @@ impl BindingEntry {
     }
 }
 
-static GLOBAL_VIEW_ENTRIES: &[BindingEntry] = &[BindingEntry::action(
-    KeyChord::plain(KeyCode::KeyZ),
-    "Zoom in",
-    BindingAction::ZoomIn,
-)];
+static INVENTORY_ENTRIES: &[BindingEntry] = &[
+    BindingEntry::action(
+        KeyChord::plain(KeyCode::KeyI),
+        "Give item",
+        BindingAction::GiveItem,
+    ),
+    BindingEntry::action(
+        KeyChord::shift(KeyCode::KeyI),
+        "Give special item",
+        BindingAction::GiveSpecialItem,
+    ),
+];
+
+static INVENTORY_GROUP: BindingGroup =
+    BindingGroup::new("Inventory", INVENTORY_ENTRIES);
+
+static GLOBAL_VIEW_ENTRIES: &[BindingEntry] = &[
+    BindingEntry::action(
+        KeyChord::plain(KeyCode::KeyZ),
+        "Zoom in",
+        BindingAction::ZoomIn,
+    ),
+    BindingEntry::group(
+        KeyChord::plain(KeyCode::KeyI),
+        "Inventory",
+        &INVENTORY_GROUP,
+    ),
+];
 
 static GLOBAL_VIEW_GROUP: BindingGroup =
     BindingGroup::new("View", GLOBAL_VIEW_ENTRIES);

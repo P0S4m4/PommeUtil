@@ -5,11 +5,13 @@
 //! so on) is returned as a typed request rather than hidden behind a closure.
 
 use crate::app::input::InputKey;
+use pomme_item::ItemStack;
 use winit::keyboard::KeyCode;
 
 use super::bindings::{
     BindingAction, BindingOutcome, DirectAction, KeyChord, ResolvedAction,
 };
+use super::inventory;
 use super::modules::{
     BindMode, ModuleBind, ModuleData, ModuleId, ModuleSettingError, SettingId, SettingValue,
 };
@@ -21,6 +23,7 @@ use super::objects::{
 use super::prompts::{
     NumberKind, NumericRange, Prompt, PromptBuildError, PromptEngine,
     PromptId, PromptOutcome, PromptResult, PromptSnapshotKind, PromptStartError, PromptValue,
+    StringRules,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,7 @@ pub enum ActionError {
     PromptBuild(PromptBuildError),
     PromptStart(PromptStartError),
     ConfigMutation(ConfigTreeError),
+    NoMatchingItem,
 }
 
 impl From<ResolveError> for ActionError {
@@ -78,6 +82,8 @@ pub enum ExternalActionRequest {
     ConnectServer { target: ObjectPath },
     LoadConfig { target: ObjectPath },
     EditObject { target: ObjectPath },
+    /// Give the stack to the player's currently selected hotbar slot.
+    GiveItemToSelectedSlot { stack: ItemStack },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +101,8 @@ pub enum ActionOutcome {
 pub enum PromptDispatchOutcome {
     Input(PromptOutcome),
     Applied { target: ObjectPath },
+    PromptStarted { id: PromptId },
+    External(ExternalActionRequest),
     Failed(ActionError),
 }
 
@@ -117,12 +125,33 @@ struct PendingBindCapture {
     mode: BindMode,
 }
 
+#[derive(Debug)]
+enum PendingGive {
+    SelectItem {
+        prompt_id: PromptId,
+        special: bool,
+    },
+    Count {
+        prompt_id: PromptId,
+        stack: ItemStack,
+    },
+}
+
+impl PendingGive {
+    fn prompt_id(&self) -> PromptId {
+        match self {
+            Self::SelectItem { prompt_id, .. } | Self::Count { prompt_id, .. } => *prompt_id,
+        }
+    }
+}
+
 /// Performs Hck-local actions and retains transient module-bind and setting-
 /// prompt state between input events.
 #[derive(Debug, Default)]
 pub struct ActionExecutor {
     pending_bind: Option<PendingBindCapture>,
     pending_number_default: Option<(PromptId, SettingValue)>,
+    pending_give: Option<PendingGive>,
 }
 
 impl ActionExecutor {
@@ -159,6 +188,38 @@ impl ActionExecutor {
         self.pending_number_default = None;
     }
 
+    /// Refresh completions while one of the item-selection prompts is active.
+    pub(super) fn update_give_item_suggestions(&self, prompts: &mut PromptEngine) {
+        let Some(PendingGive::SelectItem { prompt_id, special }) = self.pending_give.as_ref() else {
+            return;
+        };
+        let Some(snapshot) = prompts.snapshot() else {
+            return;
+        };
+        if snapshot.id != *prompt_id {
+            return;
+        }
+        let super::prompts::PromptSnapshotKind::String {
+            input,
+            selected_index,
+            ..
+        } = &snapshot.kind else {
+            return;
+        };
+
+        let suggestions = if *special {
+            inventory::special_item_suggestions(input)
+        } else {
+            inventory::item_suggestions(input)
+        };
+        let select_first = *selected_index == 0 && !suggestions.is_empty();
+        if prompts.set_suggestions(*prompt_id, suggestions).is_ok() && select_first {
+            // Keep the first match selected by default, so Alt+SPC accepts it
+            // without requiring an extra navigation key.
+            let _ = prompts.handle_key(KeyChord::plain(KeyCode::ArrowDown));
+        }
+    }
+
     pub fn execute(
         &mut self,
         resolved: ResolvedAction,
@@ -169,6 +230,11 @@ impl ActionExecutor {
         let action = resolved.action;
         let result = (|| -> Result<ActionOutcome, ActionError> {
             match action {
+            BindingAction::GiveItem | BindingAction::GiveSpecialItem => {
+                let special = action == BindingAction::GiveSpecialItem;
+                let id = self.begin_give_item_prompt(prompts, special)?;
+                Ok(ActionOutcome::PromptStarted { id })
+            }
             BindingAction::ZoomIn | BindingAction::ZoomToggle => {
                 let levels = resolved
                     .universal_argument
@@ -316,6 +382,95 @@ impl ActionExecutor {
         }
     }
 
+    fn begin_give_item_prompt(
+        &mut self,
+        prompts: &mut PromptEngine,
+        special: bool,
+    ) -> Result<PromptId, ActionError> {
+        self.pending_give = None;
+        self.pending_number_default = None;
+        let label = if special { "Special item" } else { "Item" };
+        let id = prompts.begin(
+            Prompt::string(label, "", StringRules::new(false, Some(64))),
+            None,
+        )?;
+        self.pending_give = Some(PendingGive::SelectItem {
+            prompt_id: id,
+            special,
+        });
+        Ok(id)
+    }
+
+    fn begin_give_count_prompt(
+        &mut self,
+        prompts: &mut PromptEngine,
+        stack: ItemStack,
+    ) -> Result<PromptId, ActionError> {
+        let range = NumericRange::new(SettingValue::U8(0), SettingValue::U8(255))?;
+        let prompt = Prompt::number(
+            "[N][255>1>0]",
+            NumberKind::U8,
+            SettingValue::U8(1),
+            Some(range),
+        )?;
+        let id = prompts.begin(prompt, None)?;
+
+        // Keep the default in the prompt header, but leave the edit buffer
+        // empty so typing "jg" enters 64 rather than appending to "1".
+        let _ = prompts.handle_key(KeyChord::plain(KeyCode::Home));
+        let _ = prompts.handle_key(KeyChord::plain(KeyCode::Delete));
+
+        self.pending_number_default = Some((id, SettingValue::U8(1)));
+        self.pending_give = Some(PendingGive::Count {
+            prompt_id: id,
+            stack,
+        });
+        Ok(id)
+    }
+
+    fn complete_give_prompt(
+        &mut self,
+        pending: PendingGive,
+        result: PromptResult,
+        prompts: &mut PromptEngine,
+    ) -> PromptDispatchOutcome {
+        match pending {
+            PendingGive::SelectItem { special, .. } => {
+                let PromptValue::String(name) = result.value else {
+                    return PromptDispatchOutcome::Failed(ActionError::UnsupportedSettingType);
+                };
+                let stack = if special {
+                    inventory::special_item_stack(&name)
+                } else {
+                    inventory::item_stack(&name)
+                };
+                let Some(stack) = stack else {
+                    return PromptDispatchOutcome::Failed(ActionError::NoMatchingItem);
+                };
+                match self.begin_give_count_prompt(prompts, stack) {
+                    Ok(id) => PromptDispatchOutcome::PromptStarted { id },
+                    Err(error) => PromptDispatchOutcome::Failed(error),
+                }
+            }
+            PendingGive::Count { mut stack, .. } => {
+                self.clear_pending_number_default();
+                let PromptValue::Number(SettingValue::U8(count)) = result.value else {
+                    return PromptDispatchOutcome::Failed(ActionError::UnsupportedSettingType);
+                };
+                if count == 0 {
+                    stack = ItemStack::Empty;
+                } else if let Some(data) = stack.as_present_mut() {
+                    data.count = i32::from(count);
+                } else {
+                    return PromptDispatchOutcome::Failed(ActionError::NoMatchingItem);
+                }
+                PromptDispatchOutcome::External(
+                    ExternalActionRequest::GiveItemToSelectedSlot { stack },
+                )
+            }
+        }
+    }
+
     /// Complete a pending module-bind capture using the application's typed
     /// physical input identifier. This supports keyboard, mouse, and gamepad
     /// keys without teaching Hck how to decode platform events.
@@ -346,9 +501,17 @@ impl ActionExecutor {
         &mut self,
         outcome: PromptOutcome,
         objects: &mut ObjectModel,
+        prompts: &mut PromptEngine,
     ) -> PromptDispatchOutcome {
         match outcome {
             PromptOutcome::Committed(result) => {
+                if let Some(pending) = self.pending_give.take() {
+                    if pending.prompt_id() == result.id {
+                        return self.complete_give_prompt(pending, result, prompts);
+                    }
+                    self.pending_give = Some(pending);
+                }
+
                 self.clear_pending_number_default();
                 match apply_prompt_result(objects, result) {
                     Ok(target) => PromptDispatchOutcome::Applied { target },
@@ -357,6 +520,7 @@ impl ActionExecutor {
             }
             cancelled @ PromptOutcome::Cancelled { .. } => {
                 self.clear_pending_number_default();
+                self.pending_give = None;
                 PromptDispatchOutcome::Input(cancelled)
             }
             other => PromptDispatchOutcome::Input(other),

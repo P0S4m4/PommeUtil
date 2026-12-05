@@ -11,6 +11,7 @@ pub mod modules;
 pub mod navigation;
 pub mod objects;
 pub mod prompts;
+pub mod inventory;
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -263,7 +264,17 @@ impl Hck {
             chord
         };
         let outcome = self.prompts.handle_key(prompt_chord);
-        let dispatch = self.executor.handle_prompt_outcome(outcome, &mut self.objects);
+        let dispatch = self.executor.handle_prompt_outcome(
+            outcome,
+            &mut self.objects,
+            &mut self.prompts,
+        );
+        if let PromptDispatchOutcome::External(request) = &dispatch {
+            self.pending_external.push_back(request.clone());
+        }
+        if let PromptDispatchOutcome::Failed(error) = &dispatch {
+            self.message = format!("{error:?}");
+        }
         if !self.prompts.is_active() {
             self.executor.clear_pending_number_default();
             self.bindings.begin_idle(Instant::now());
@@ -288,7 +299,11 @@ impl Hck {
             _ => character,
         };
 
-        self.prompts.handle_text(character)
+        let outcome = self.prompts.handle_text(character);
+        if matches!(outcome, PromptOutcome::Pending) {
+            self.executor.update_give_item_suggestions(&mut self.prompts);
+        }
+        outcome
     }
 
     /// Unified Hck key dispatcher. Prompts and bind capture take precedence
@@ -559,6 +574,105 @@ mod tests {
         );
         assert_eq!(hck.message_line(), "SPC  Alt+g");
     }
+    fn start_inventory_prompt(hck: &mut Hck, special: bool) {
+        let start = Instant::now();
+        let give_key = if special {
+            KeyChord::shift(winit::keyboard::KeyCode::KeyI)
+        } else {
+            KeyChord::plain(winit::keyboard::KeyCode::KeyI)
+        };
+        let sequence = [
+            KeyChord::alt(winit::keyboard::KeyCode::Space),
+            KeyChord::plain(winit::keyboard::KeyCode::KeyV),
+            KeyChord::plain(winit::keyboard::KeyCode::KeyI),
+            give_key,
+        ];
+        for (index, chord) in sequence.into_iter().enumerate() {
+            hck.dispatch_key(
+                chord,
+                false,
+                start + std::time::Duration::from_millis(index as u64),
+            );
+        }
+        // Ignore the text event associated with the key that opened the prompt.
+        assert_eq!(hck.handle_prompt_text('i'), PromptOutcome::Ignored);
+    }
+
+    fn choose_barrier_and_open_count_prompt(hck: &mut Hck) {
+        for character in "barri".chars() {
+            assert_eq!(hck.handle_prompt_text(character), PromptOutcome::Pending);
+        }
+        let snapshot = hck.prompts().snapshot().unwrap();
+        let crate::hck::prompts::PromptSnapshotKind::String { suggestions, .. } = snapshot.kind else {
+            panic!("expected item suggestions");
+        };
+        assert_eq!(suggestions.first().map(|entry| entry.value.as_str()), Some("barrier"));
+        assert!(suggestions.first().is_some_and(|entry| entry.selected));
+        assert!(matches!(
+            hck.handle_prompt_key(KeyChord::alt(winit::keyboard::KeyCode::Space)),
+            PromptDispatchOutcome::PromptStarted { .. },
+        ));
+    }
+
+    #[test]
+    fn give_item_uses_registry_suggestions_and_defaults_to_one() {
+        let mut hck = Hck::new();
+        start_inventory_prompt(&mut hck, false);
+        choose_barrier_and_open_count_prompt(&mut hck);
+
+        let snapshot = hck.prompts().snapshot().unwrap();
+        assert_eq!(snapshot.label, "[N][255>1>0]");
+        assert!(matches!(
+            snapshot.kind,
+            crate::hck::prompts::PromptSnapshotKind::Number { ref input, .. } if input.is_empty()
+        ));
+
+        assert!(matches!(
+            hck.handle_prompt_key(KeyChord::alt(winit::keyboard::KeyCode::Space)),
+            PromptDispatchOutcome::External(ExternalActionRequest::GiveItemToSelectedSlot {
+                stack: pomme_item::ItemStack::Present(ref data),
+            }) if data.kind == pomme_registry::builtin::ItemKind::Barrier && data.count == 1
+        ));
+    }
+
+    #[test]
+    fn give_item_accepts_a_home_row_stack_count() {
+        let mut hck = Hck::new();
+        start_inventory_prompt(&mut hck, false);
+        choose_barrier_and_open_count_prompt(&mut hck);
+
+        assert_eq!(hck.handle_prompt_text('j'), PromptOutcome::Pending);
+        assert_eq!(hck.handle_prompt_text('g'), PromptOutcome::Pending);
+        assert!(matches!(
+            hck.handle_prompt_key(KeyChord::alt(winit::keyboard::KeyCode::Space)),
+            PromptDispatchOutcome::External(ExternalActionRequest::GiveItemToSelectedSlot {
+                stack: pomme_item::ItemStack::Present(ref data),
+            }) if data.kind == pomme_registry::builtin::ItemKind::Barrier && data.count == 64
+        ));
+    }
+
+    #[test]
+    fn give_special_item_uses_the_predefined_stack_catalog() {
+        let mut hck = Hck::new();
+        start_inventory_prompt(&mut hck, true);
+        for character in "test_block_start".chars() {
+            assert_eq!(hck.handle_prompt_text(character), PromptOutcome::Pending);
+        }
+        assert!(matches!(
+            hck.handle_prompt_key(KeyChord::alt(winit::keyboard::KeyCode::Space)),
+            PromptDispatchOutcome::PromptStarted { .. },
+        ));
+        assert!(matches!(
+            hck.handle_prompt_key(KeyChord::alt(winit::keyboard::KeyCode::Space)),
+            PromptDispatchOutcome::External(ExternalActionRequest::GiveItemToSelectedSlot {
+                stack: pomme_item::ItemStack::Present(ref data),
+            }) if data.kind == pomme_registry::builtin::ItemKind::TestBlock
+                && data.count == 1
+                && data.component::<pomme_item::components::BlockItemStateProperties>()
+                    .is_some_and(|state| state.properties == vec![("mode".to_owned(), "start".to_owned())])
+        ));
+    }
+
 }
 
 /// Number prompts use the same home-row digit layout as universal arguments:
