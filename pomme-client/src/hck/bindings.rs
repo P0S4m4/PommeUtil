@@ -1013,22 +1013,28 @@ impl BindingEngine {
             return BindingOutcome::InvalidArgument(UniversalArgumentError::ExpectedDigit);
         }
 
-        // IJKL and Shift+IJKL are global NORMAL-mode navigation keys. They
-        // stay available even while a prefix group is open; an operand key is consumed above
-        // first when the universal-argument parser is waiting for a digit.
-        if let Some(action) = direct_action(chord) {
-            let argument = match self.take_argument() {
-                Ok(argument) => argument,
-                Err(error) => {
-                    self.reset_transient();
-                    return BindingOutcome::InvalidArgument(error);
-                }
-            };
-            self.reset_transient();
-            return BindingOutcome::PassThrough {
-                direct_action: Some(action),
-                universal_argument: argument,
-            };
+        // IJKL and Shift+IJKL remain available as NORMAL-mode navigation
+        // keys, but an explicit binding in the active prefix group takes
+        // precedence. Otherwise a group entry such as `i` would be swallowed
+        // by the global MoveUp/MoveParent mapping before it can be resolved.
+        let has_active_binding = self.groups.last().is_some_and(|active| {
+            active.entries.iter().any(|entry| entry.key == chord)
+        });
+        if !has_active_binding {
+            if let Some(action) = direct_action(chord) {
+                let argument = match self.take_argument() {
+                    Ok(argument) => argument,
+                    Err(error) => {
+                        self.reset_transient();
+                        return BindingOutcome::InvalidArgument(error);
+                    }
+                };
+                self.reset_transient();
+                return BindingOutcome::PassThrough {
+                    direct_action: Some(action),
+                    universal_argument: argument,
+                };
+            }
         }
 
         if let Some(active) = self.groups.last().cloned() {
@@ -1472,6 +1478,70 @@ mod tests {
             ),
             BindingOutcome::Action(ResolvedAction {
                 action: BindingAction::ZoomOut,
+                target: None,
+                universal_argument: None,
+            }),
+        );
+    }
+
+    #[test]
+    fn explicit_nested_group_bindings_take_precedence_over_ijkl_navigation() {
+        let model = ObjectModel::new();
+        let selected = fullbright_path();
+        let mut engine = BindingEngine::new();
+        let now = Instant::now();
+
+        assert_eq!(
+            send(
+                &mut engine,
+                &model,
+                &selected,
+                KeyChord::alt(KeyCode::Space),
+                now,
+            ),
+            BindingOutcome::Pending,
+        );
+        assert_eq!(
+            send(
+                &mut engine,
+                &model,
+                &selected,
+                KeyChord::plain(KeyCode::KeyV),
+                now + Duration::from_millis(1),
+            ),
+            BindingOutcome::Pending,
+        );
+        assert_eq!(
+            send(
+                &mut engine,
+                &model,
+                &selected,
+                KeyChord::plain(KeyCode::KeyI),
+                now + Duration::from_millis(2),
+            ),
+            BindingOutcome::Pending,
+        );
+
+        assert_eq!(
+            engine.sequence(),
+            &[
+                KeyChord::alt(KeyCode::Space),
+                KeyChord::plain(KeyCode::KeyV),
+                KeyChord::plain(KeyCode::KeyI),
+            ],
+        );
+        assert_eq!(engine.groups.last().unwrap().name, "Inventory");
+
+        assert_eq!(
+            send(
+                &mut engine,
+                &model,
+                &selected,
+                KeyChord::plain(KeyCode::KeyI),
+                now + Duration::from_millis(3),
+            ),
+            BindingOutcome::Action(ResolvedAction {
+                action: BindingAction::GiveItem,
                 target: None,
                 universal_argument: None,
             }),
