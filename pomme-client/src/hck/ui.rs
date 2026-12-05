@@ -131,9 +131,15 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
     // Keep the hint panel to roughly two-thirds of the screen. Bindings that
     // do not fit move to a separate row instead of stretching across the UI.
     let hint_panel_width = screen_w * (2.0 / 3.0);
+    let hint_key_width = hint_items
+        .iter()
+        .map(|hint| hint.key.chars().count())
+        .max()
+        .unwrap_or(0);
     let hint_rows = wrap_binding_hints(
         &hint_items,
         hint_panel_width - HORIZONTAL_PADDING * 2.0,
+        hint_key_width,
     );
     let hint_height = hint_rows.len() as f32 * LINE_HEIGHT;
     let hint_y = message_y - UI_GAP - hint_height;
@@ -279,7 +285,7 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
         elements.push(rect(0.0, row_y, screen_w, LINE_HEIGHT, STATUS_BG));
         let mut spans = Vec::new();
         for (key, name) in row {
-            spans.push(make_span(key.clone(), ACCENT));
+            spans.push(make_span(format!("{key:<hint_key_width$}"), ACCENT));
             if !name.is_empty() {
                 spans.push(make_span(format!(" {name}"), TEXT));
             }
@@ -532,20 +538,22 @@ fn format_float(value: impl std::fmt::Display) -> String {
     result
 }
 
-fn wrap_binding_hints(bindings: &[HintDisplay], max_width: f32) -> Vec<Vec<(String, String)>> {
+fn wrap_binding_hints(
+    bindings: &[HintDisplay],
+    max_width: f32,
+    key_width: usize,
+) -> Vec<Vec<(String, String)>> {
     if bindings.is_empty() {
         return Vec::new();
     }
     let char_width = FONT_RASTER_SIZE * FONT_ADVANCE_RATIO;
     let max_chars = (max_width.max(char_width) / char_width).floor() as usize;
+    let key_column_width = key_width + 1;
     let mut rows = Vec::new();
     let mut current = Vec::new();
     let mut current_chars = 0usize;
     for binding in bindings {
-        let characters = binding.key.chars().count()
-            + if binding.name.is_empty() { 0 } else { 1 }
-            + binding.name.chars().count()
-            + 4;
+        let characters = key_column_width + binding.name.chars().count() + 4;
         if !current.is_empty() && current_chars + characters > max_chars {
             rows.push(std::mem::take(&mut current));
             current_chars = 0;
