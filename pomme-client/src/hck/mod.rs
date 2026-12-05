@@ -39,6 +39,9 @@ pub struct Hck {
     pending_external: VecDeque<ExternalActionRequest>,
     message: String,
     cancelled_message: Option<String>,
+    cancelled_prompt: Option<crate::hck::prompts::PromptSnapshot>,
+    cancelled_message_is_bind_capture: bool,
+    suppress_next_prompt_text: bool,
 }
 
 impl Default for Hck {
@@ -59,6 +62,9 @@ impl Hck {
             pending_external: VecDeque::new(),
             message: String::new(),
             cancelled_message: None,
+            cancelled_prompt: None,
+            cancelled_message_is_bind_capture: false,
+            suppress_next_prompt_text: false,
         }
     }
 
@@ -78,6 +84,9 @@ impl Hck {
         self.executor.cancel_bind_capture();
         self.message.clear();
         self.cancelled_message = None;
+        self.cancelled_prompt = None;
+        self.cancelled_message_is_bind_capture = false;
+        self.suppress_next_prompt_text = false;
     }
 
     pub fn toggle_open(&mut self) {
@@ -122,22 +131,39 @@ impl Hck {
     pub fn set_message(&mut self, message: impl Into<String>) {
         self.message = message.into();
         self.cancelled_message = None;
+        self.cancelled_prompt = None;
+        self.cancelled_message_is_bind_capture = false;
     }
 
     pub fn clear_message(&mut self) {
         self.message.clear();
         self.cancelled_message = None;
+        self.cancelled_prompt = None;
+        self.cancelled_message_is_bind_capture = false;
     }
 
     /// Content for the bottom minibuffer row. Interactive input takes
     /// precedence over ordinary messages; cancelled input is preserved with
-    /// the `Alt+g` prefix until the next key or a second `Alt+g`.
+    /// an `Alt+g` suffix until the next key or a second `Alt+g`.
     pub fn message_line(&self) -> String {
         if let Some(message) = &self.cancelled_message {
-            return message.clone();
+            return format!("{message}  Alt+g");
         }
         self.interaction_message()
             .unwrap_or_else(|| self.message.clone())
+    }
+
+    /// Return the preserved message body without the orange cancellation hint.
+    pub fn cancelled_message(&self) -> Option<&str> {
+        self.cancelled_message.as_deref()
+    }
+
+    pub fn cancelled_prompt(&self) -> Option<&crate::hck::prompts::PromptSnapshot> {
+        self.cancelled_prompt.as_ref()
+    }
+
+    pub fn cancelled_message_is_bind_capture(&self) -> bool {
+        self.cancelled_message_is_bind_capture
     }
 
     fn interaction_message(&self) -> Option<String> {
@@ -227,6 +253,10 @@ impl Hck {
 
     /// Forward one Unicode text-input character to the active prompt.
     pub fn handle_prompt_text(&mut self, character: char) -> PromptOutcome {
+        // The text attached to the key that opened a prompt is not prompt input.
+        if std::mem::take(&mut self.suppress_next_prompt_text) {
+            return PromptOutcome::Ignored;
+        }
         self.prompts.handle_text(character)
     }
 
@@ -238,12 +268,18 @@ impl Hck {
             // A second Alt+g clears the preserved cancellation line.
             if self.cancelled_message.take().is_some() {
                 self.message.clear();
+                self.cancelled_prompt = None;
+                self.cancelled_message_is_bind_capture = false;
                 return DispatchOutcome::PassThrough;
             }
 
+            let cancelled_prompt = self.prompts.snapshot();
+            let was_capturing_bind = self.executor.is_capturing_bind();
             let previous = self.interaction_message();
             self.message.clear();
-            self.cancelled_message = previous.map(|line| format!("Alt+g  {line}"));
+            self.cancelled_message = previous;
+            self.cancelled_prompt = cancelled_prompt;
+            self.cancelled_message_is_bind_capture = was_capturing_bind;
 
             if self.prompts.is_active() {
                 let outcome = self.prompts.cancel();
@@ -264,6 +300,9 @@ impl Hck {
         // Any subsequent input acknowledges and clears the previous
         // cancellation line before starting a new interaction.
         self.cancelled_message = None;
+        self.cancelled_prompt = None;
+        self.cancelled_message_is_bind_capture = false;
+        self.suppress_next_prompt_text = false;
 
         if self.prompts.is_active() {
             return DispatchOutcome::Prompt(self.handle_prompt_key(chord));
@@ -294,6 +333,9 @@ impl Hck {
             }
             BindingOutcome::Action(action) => {
                 let outcome = self.execute_binding_action(action);
+                if matches!(&outcome, ActionOutcome::PromptStarted { .. }) {
+                    self.suppress_next_prompt_text = true;
+                }
                 if let ActionOutcome::External(request) = &outcome {
                     self.pending_external.push_back(request.clone());
                 }
@@ -371,6 +413,45 @@ mod tests {
     }
 
     #[test]
+    fn prompt_trigger_text_is_skipped_once() {
+        let mut hck = Hck::new();
+        let target = ObjectPath::from_segments(vec![
+            PathSegment::Root(RootObject::Modules),
+            PathSegment::ModuleCategory(crate::hck::modules::ModuleCategory::Render),
+            PathSegment::Module(crate::hck::modules::ModuleId::FullBright),
+            PathSegment::Setting(crate::hck::modules::render::fullbright::LIGHTMAP_GROUP),
+            PathSegment::Setting(crate::hck::modules::render::fullbright::MULTIPLIER_SETTING),
+        ]);
+        {
+            let Hck { objects, navigation, .. } = &mut hck;
+            navigation.select(objects, target).unwrap();
+        }
+
+        let start = Instant::now();
+        assert_eq!(
+            hck.dispatch_key(KeyChord::plain(winit::keyboard::KeyCode::Space), false, start),
+            DispatchOutcome::Binding(BindingOutcome::Pending),
+        );
+        assert!(matches!(
+            hck.dispatch_key(
+                KeyChord::plain(winit::keyboard::KeyCode::KeyE),
+                false,
+                start + std::time::Duration::from_millis(1),
+            ),
+            DispatchOutcome::Action(ActionOutcome::PromptStarted { .. }),
+        ));
+
+        // The same KeyE event is forwarded to text input after dispatch.
+        assert_eq!(hck.handle_prompt_text('e'), PromptOutcome::Ignored);
+        let snapshot = hck.prompts().snapshot().unwrap();
+        let crate::hck::prompts::PromptSnapshotKind::Number { input, .. } = &snapshot.kind else {
+            panic!("expected number prompt");
+        };
+        assert_eq!(input, "1");
+        assert_eq!(hck.handle_prompt_text('5'), PromptOutcome::Pending);
+    }
+
+    #[test]
     fn alt_g_cancels_prompt_and_preserves_its_minibuffer_line() {
         let mut hck = Hck::new();
         hck.prompts_mut()
@@ -391,7 +472,7 @@ mod tests {
         );
 
         assert!(!hck.prompts().is_active());
-        assert_eq!(hck.message_line(), "Alt+g  [S][CFM] Player: Steve|");
+        assert_eq!(hck.message_line(), "[S][CFM] Player: Steve|  Alt+g");
     }
 
     #[test]
@@ -417,7 +498,7 @@ mod tests {
             false,
             now,
         );
-        assert_eq!(hck.message_line(), "Alt+g  SPC");
+        assert_eq!(hck.message_line(), "SPC  Alt+g");
     }
 }
 

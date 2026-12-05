@@ -582,13 +582,23 @@ pub fn apply_direct_navigation(
         return Ok(false);
     }
 
-    match action {
-        DirectAction::MoveUp | DirectAction::MoveDown => {
+    let collapse = matches!(
+        action,
+        DirectAction::CollapseUp
+            | DirectAction::CollapseLeft
+            | DirectAction::CollapseDown
+            | DirectAction::CollapseRight
+    );
+
+    let changed = match action {
+        DirectAction::MoveUp | DirectAction::CollapseUp
+        | DirectAction::MoveDown | DirectAction::CollapseDown => {
             let steps = isize::try_from(count).unwrap_or(isize::MAX);
-            let delta = if action == DirectAction::MoveUp { -steps } else { steps };
-            navigation.move_vertical(objects, delta)
+            let moving_up = matches!(action, DirectAction::MoveUp | DirectAction::CollapseUp);
+            let delta = if moving_up { -steps } else { steps };
+            navigation.move_vertical(objects, delta)?
         }
-        DirectAction::MoveLeft => {
+        DirectAction::MoveLeft | DirectAction::CollapseLeft => {
             let mut changed = false;
             for _ in 0..count {
                 if !navigation.move_parent(objects)? {
@@ -596,9 +606,9 @@ pub fn apply_direct_navigation(
                 }
                 changed = true;
             }
-            Ok(changed)
+            changed
         }
-        DirectAction::MoveRight => {
+        DirectAction::MoveRight | DirectAction::CollapseRight => {
             let mut changed = false;
             for _ in 0..count {
                 if !navigation.enter_selected(objects)? {
@@ -606,8 +616,48 @@ pub fn apply_direct_navigation(
                 }
                 changed = true;
             }
-            Ok(changed)
+            changed
         }
+    };
+
+    if collapse {
+        Ok(collapse_current_menu(objects, navigation)? || changed)
+    } else {
+        Ok(changed)
+    }
+}
+
+/// Collapse the selected branch or, when the selection is a leaf, the
+/// nearest visible expanded ancestor. Selection moves to the collapsed node
+/// so it remains visible in the projected tree.
+fn collapse_current_menu(
+    objects: &ObjectModel,
+    navigation: &mut NavigationState,
+) -> Result<bool, NavigationError> {
+    let rows = navigation.visible_rows(objects)?;
+    let mut path = navigation.selected_path().clone();
+
+    loop {
+        if &path != navigation.viewport_root()
+            && let Some(index) = rows.iter().position(|row| row.path == path)
+        {
+            let depth = rows[index].depth;
+            let is_expanded = rows
+                .get(index + 1)
+                .is_some_and(|next| next.depth > depth);
+            if is_expanded {
+                navigation.select(objects, path)?;
+                return navigation.toggle_expanded(objects);
+            }
+        }
+
+        let Some(parent) = path.parent() else {
+            return Ok(false);
+        };
+        if !parent.is_at_or_below(navigation.viewport_root()) {
+            return Ok(false);
+        }
+        path = parent;
     }
 }
 
@@ -793,6 +843,28 @@ mod tests {
             hck.navigation().selected_path(),
             &ObjectPath::root().child(PathSegment::Root(RootObject::Configs)),
         );
+    }
+
+    #[test]
+    fn shift_navigation_collapses_the_current_expanded_branch() {
+        let model = ObjectModel::new();
+        let modules = ObjectPath::root().child(PathSegment::Root(RootObject::Modules));
+        let mut navigation = NavigationState::new();
+
+        navigation.select(&model, modules.clone()).unwrap();
+        navigation.toggle_expanded(&model).unwrap();
+        apply_direct_navigation(
+            DirectAction::CollapseDown,
+            None,
+            &model,
+            &mut navigation,
+        )
+        .unwrap();
+
+        let rows = navigation.visible_rows(&model).unwrap();
+        assert!(!rows.iter().any(|row| {
+            row.path != modules && row.path.is_at_or_below(&modules)
+        }));
     }
 
     #[test]

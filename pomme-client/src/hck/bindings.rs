@@ -3,6 +3,7 @@
 //! The engine owns only transient input state. It resolves actions to typed
 //! object paths; a later command executor performs the actual mutations.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use crate::hck::objects::{
 use super::objects::RootObject;
 
 /// Time without another key press before the current binding hints appear.
-pub const HINT_DELAY: Duration = Duration::from_millis(500);
+pub const HINT_DELAY: Duration = Duration::from_secs(1);
 
 /// Modifier state used by Hck bindings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -774,20 +775,34 @@ pub enum DirectAction {
     MoveLeft,
     MoveDown,
     MoveRight,
+    CollapseUp,
+    CollapseLeft,
+    CollapseDown,
+    CollapseRight,
 }
 
 pub fn direct_action(chord: KeyChord) -> Option<DirectAction> {
-    if chord == KeyChord::plain(KeyCode::KeyI) {
-        Some(DirectAction::MoveUp)
-    } else if chord == KeyChord::plain(KeyCode::KeyJ) {
-        Some(DirectAction::MoveLeft)
-    } else if chord == KeyChord::plain(KeyCode::KeyK) {
-        Some(DirectAction::MoveDown)
-    } else if chord == KeyChord::plain(KeyCode::KeyL) {
-        Some(DirectAction::MoveRight)
-    } else {
-        None
+    if chord.modifiers == KeyModifiers::NONE {
+        return match chord.key {
+            KeyCode::KeyI => Some(DirectAction::MoveUp),
+            KeyCode::KeyJ => Some(DirectAction::MoveLeft),
+            KeyCode::KeyK => Some(DirectAction::MoveDown),
+            KeyCode::KeyL => Some(DirectAction::MoveRight),
+            _ => None,
+        };
     }
+
+    if chord.modifiers == KeyModifiers::SHIFT {
+        return match chord.key {
+            KeyCode::KeyI => Some(DirectAction::CollapseUp),
+            KeyCode::KeyJ => Some(DirectAction::CollapseLeft),
+            KeyCode::KeyK => Some(DirectAction::CollapseDown),
+            KeyCode::KeyL => Some(DirectAction::CollapseRight),
+            _ => None,
+        };
+    }
+
+    None
 }
 
 /// One action returned by the binding engine. A contextual action carries the
@@ -855,6 +870,7 @@ pub struct BindingEngine {
     sequence: Vec<KeyChord>,
     universal_argument: Option<UniversalArgument>,
     last_activity: Option<Instant>,
+    hints_visible: Cell<bool>,
 }
 
 impl BindingEngine {
@@ -960,8 +976,8 @@ impl BindingEngine {
             return BindingOutcome::InvalidArgument(UniversalArgumentError::ExpectedDigit);
         }
 
-        // IJKL are global NORMAL-mode navigation keys. They stay available
-        // even while a prefix group is open; an operand key is consumed above
+        // IJKL and Shift+IJKL are global NORMAL-mode navigation keys. They
+        // stay available even while a prefix group is open; an operand key is consumed above
         // first when the universal-argument parser is waiting for a digit.
         if let Some(action) = direct_action(chord) {
             let argument = match self.take_argument() {
@@ -1073,12 +1089,15 @@ impl BindingEngine {
 
     /// Return hints after the configured idle delay.
     pub fn hints(&self, now: Instant) -> Option<BindingHintSnapshot> {
-        let last_activity = self.last_activity?;
-        if now.saturating_duration_since(last_activity) < HINT_DELAY {
-            return None;
+        if !self.hints_visible.get() {
+            let last_activity = self.last_activity?;
+            if now.saturating_duration_since(last_activity) < HINT_DELAY {
+                return None;
+            }
         }
 
         if let Some(group) = self.groups.last() {
+            self.hints_visible.set(true);
             return Some(BindingHintSnapshot {
                 group: group.name.clone(),
                 sequence: self.sequence.clone(),
@@ -1105,6 +1124,7 @@ impl BindingEngine {
             return None;
         }
 
+        self.hints_visible.set(true);
         Some(BindingHintSnapshot {
             group: "Root".to_owned(),
             sequence: Vec::new(),
@@ -1159,6 +1179,7 @@ impl BindingEngine {
         self.sequence.clear();
         self.universal_argument = None;
         self.last_activity = None;
+        self.hints_visible.set(false);
     }
 }
 
@@ -1235,6 +1256,51 @@ mod tests {
         now: Instant,
     ) -> BindingOutcome {
         engine.handle_key(chord, false, model, selected, now)
+    }
+
+    #[test]
+    fn shift_ijkl_are_collapse_navigation_actions() {
+        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyI)), Some(DirectAction::CollapseUp));
+        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyJ)), Some(DirectAction::CollapseLeft));
+        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyK)), Some(DirectAction::CollapseDown));
+        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyL)), Some(DirectAction::CollapseRight));
+    }
+
+    #[test]
+    fn binding_hints_stay_visible_until_the_chain_resets() {
+        let model = ObjectModel::new();
+        let selected = ObjectPath::root().child(PathSegment::Root(RootObject::AltManager));
+        let mut engine = BindingEngine::new();
+        let start = Instant::now();
+
+        assert_eq!(
+            send(&mut engine, &model, &selected, KeyChord::plain(KeyCode::Space), start),
+            BindingOutcome::Pending
+        );
+        assert!(engine.hints(start + HINT_DELAY).is_some());
+
+        engine.last_activity = Some(start + HINT_DELAY + Duration::from_secs(2));
+        assert!(engine.hints(start + HINT_DELAY + Duration::from_secs(2)).is_some());
+
+        engine.reset_transient();
+        assert!(engine.hints(start + HINT_DELAY + Duration::from_secs(3)).is_none());
+    }
+
+    #[test]
+    fn incomplete_universal_argument_does_not_latch_hint_visibility() {
+        let model = ObjectModel::new();
+        let selected = ObjectPath::root().child(PathSegment::Root(RootObject::AltManager));
+        let mut engine = BindingEngine::new();
+        let start = Instant::now();
+
+        send(&mut engine, &model, &selected, KeyChord::alt(KeyCode::KeyA), start);
+        assert!(engine.hints(start + Duration::from_secs(2)).is_none());
+        assert!(!engine.hints_visible.get());
+
+        let digit_at = start + Duration::from_secs(2) + Duration::from_millis(1);
+        send(&mut engine, &model, &selected, KeyChord::plain(KeyCode::KeyA), digit_at);
+        assert!(engine.hints(digit_at + HINT_DELAY - Duration::from_millis(1)).is_none());
+        assert!(engine.hints(digit_at + HINT_DELAY).is_some());
     }
 
     #[test]

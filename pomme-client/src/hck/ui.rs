@@ -73,6 +73,7 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
     let selected_view = resolver.view(hck.objects(), selected_path).ok();
 
     let prompt = hck.prompts().snapshot();
+    let cancelled_prompt = hck.cancelled_prompt();
     let binding_capture = hck.is_capturing_module_bind();
     let prompt_active = prompt.is_some();
     let prompt_suggestions = prompt
@@ -82,7 +83,10 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
 
     // Keep the minibuffer and completion list within one third of the screen.
     let max_prompt_height = (screen_h / 3.0).max(MESSAGE_HEIGHT);
-    let has_prompt_error = prompt.as_ref().is_some_and(|snapshot| snapshot.error.is_some());
+    let has_prompt_error = prompt
+        .as_ref()
+        .or(cancelled_prompt)
+        .is_some_and(|snapshot| snapshot.error.is_some());
     let error_height = if has_prompt_error { LINE_HEIGHT } else { 0.0 };
     let max_candidate_rows = if prompt_active {
         ((max_prompt_height - MESSAGE_HEIGHT - UI_GAP - error_height) / LINE_HEIGHT)
@@ -97,7 +101,7 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
     } else {
         UI_GAP + visible_candidate_rows as f32 * LINE_HEIGHT
     };
-    let prompt_panel_height = if prompt_active {
+    let prompt_panel_height = if prompt_active || cancelled_prompt.is_some() {
         MESSAGE_HEIGHT + candidate_area_height + error_height
     } else {
         MESSAGE_HEIGHT
@@ -285,6 +289,7 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
             message_y,
             &snapshot.label,
             &snapshot.kind,
+            false,
         );
         if visible_candidate_rows > 0 {
             let first_candidate = selected_suggestion_position(&prompt_suggestions)
@@ -330,16 +335,41 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
                 PROMPT_ERROR,
             );
         }
+    } else if let Some(snapshot) = hck.cancelled_prompt() {
+        push_prompt_line(
+            &mut elements,
+            screen_w,
+            message_y,
+            &snapshot.label,
+            &snapshot.kind,
+            true,
+        );
+        if let Some(error) = snapshot.error {
+            push_text(
+                &mut elements,
+                HORIZONTAL_PADDING,
+                line_text_y(message_y + MESSAGE_HEIGHT),
+                prompt_error_text(error),
+                FONT_SCALE,
+                PROMPT_ERROR,
+            );
+        }
+    } else if let Some(message) = hck.cancelled_message() {
+        let color = if hck.cancelled_message_is_bind_capture() { TEXT } else { MUTED };
+        push_spans(
+            &mut elements,
+            HORIZONTAL_PADDING,
+            line_text_y(message_y),
+            vec![
+                make_span(message, color),
+                make_span("  ", color),
+                make_span("Alt+g", PROMPT_POINT),
+            ],
+        );
     } else {
         let message = hck.message_line();
         if !message.is_empty() {
-            let color = if message.starts_with("Alt+g  ") {
-                PROMPT_MINUS
-            } else if binding_capture {
-                TEXT
-            } else {
-                MUTED
-            };
+            let color = if binding_capture { TEXT } else { MUTED };
             push_text(
                 &mut elements,
                 HORIZONTAL_PADDING,
@@ -546,6 +576,7 @@ fn push_prompt_line(
     y: f32,
     label: &str,
     kind: &PromptSnapshotKind,
+    cancelled: bool,
 ) {
     let mut spans = Vec::new();
     match kind {
@@ -577,6 +608,10 @@ fn push_prompt_line(
             }
             spans.push(make_span(format!(" {label}"), TEXT));
         }
+    }
+    if cancelled {
+        spans.push(make_span("  ", MUTED));
+        spans.push(make_span("Alt+g", PROMPT_POINT));
     }
     push_spans(elements, HORIZONTAL_PADDING, line_text_y(y), spans);
 }
