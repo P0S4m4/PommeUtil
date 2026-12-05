@@ -37,7 +37,6 @@ const HORIZONTAL_PADDING: f32 = 8.0;
 const ACCENT_WIDTH: f32 = 2.0;
 const SEPARATOR_HEIGHT: f32 = 1.0;
 const UI_GAP: f32 = 1.0;
-const HINT_ROW_GAP: f32 = 1.0;
 
 const DIGIT: [f32; 4] = [0.88, 0.96, 0.90, 1.0];
 const PROMPT_MINUS: [f32; 4] = [0.96, 0.31, 0.36, 1.0];
@@ -129,13 +128,14 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
             })
             .unwrap_or_default()
     };
-    let hint_rows = wrap_binding_hints(&hint_items, screen_w - HORIZONTAL_PADDING * 2.0);
-    let hint_height = if hint_rows.is_empty() {
-        0.0
-    } else {
-        hint_rows.len() as f32 * LINE_HEIGHT
-            + hint_rows.len().saturating_sub(1) as f32 * HINT_ROW_GAP
-    };
+    // Keep the hint panel to roughly two-thirds of the screen. Bindings that
+    // do not fit move to a separate row instead of stretching across the UI.
+    let hint_panel_width = screen_w * (2.0 / 3.0);
+    let hint_rows = wrap_binding_hints(
+        &hint_items,
+        hint_panel_width - HORIZONTAL_PADDING * 2.0,
+    );
+    let hint_height = hint_rows.len() as f32 * LINE_HEIGHT;
     let hint_y = message_y - UI_GAP - hint_height;
     let status_y = if hint_rows.is_empty() {
         message_y - UI_GAP - STATUS_HEIGHT
@@ -272,9 +272,10 @@ pub fn build(hck: &Hck, screen_w: f32, screen_h: f32) -> Vec<MenuElement> {
         VALUE,
     );
 
-    // Contextual binding hints, each line independently separated by one px.
+    // Hint text is wrapped within two-thirds of the screen, while each row's
+    // background spans the full overlay width. Rows touch without a pixel gap.
     for (row_index, row) in hint_rows.iter().enumerate() {
-        let row_y = hint_y + row_index as f32 * (LINE_HEIGHT + HINT_ROW_GAP);
+        let row_y = hint_y + row_index as f32 * LINE_HEIGHT;
         elements.push(rect(0.0, row_y, screen_w, LINE_HEIGHT, STATUS_BG));
         let mut spans = Vec::new();
         for (key, name) in row {

@@ -81,6 +81,7 @@ impl Hck {
     pub fn close(&mut self) {
         self.open = false;
         let _ = self.prompts.cancel();
+        self.executor.clear_pending_number_default();
         let _ = self.bindings.cancel();
         self.executor.cancel_bind_capture();
         self.message.clear();
@@ -248,9 +249,23 @@ impl Hck {
     /// Forward a physical key to the active prompt and apply a committed value
     /// to the setting path captured when that prompt opened.
     pub fn handle_prompt_key(&mut self, chord: KeyChord) -> PromptDispatchOutcome {
-        let outcome = self.prompts.handle_key(chord);
+        let confirm = KeyChord::alt(winit::keyboard::KeyCode::Space);
+        if chord == KeyChord::plain(winit::keyboard::KeyCode::Enter) {
+            return PromptDispatchOutcome::Input(PromptOutcome::Ignored);
+        }
+        if chord == confirm {
+            self.executor
+                .fill_empty_number_prompt_default(&mut self.prompts);
+        }
+        let prompt_chord = if chord == confirm {
+            KeyChord::plain(winit::keyboard::KeyCode::Enter)
+        } else {
+            chord
+        };
+        let outcome = self.prompts.handle_key(prompt_chord);
         let dispatch = self.executor.handle_prompt_outcome(outcome, &mut self.objects);
         if !self.prompts.is_active() {
+            self.executor.clear_pending_number_default();
             self.bindings.begin_idle(Instant::now());
         }
         dispatch
@@ -299,6 +314,7 @@ impl Hck {
 
             if self.prompts.is_active() {
                 let outcome = self.prompts.cancel();
+                self.executor.clear_pending_number_default();
                 let _ = self.bindings.cancel();
                 self.executor.cancel_bind_capture();
                 return DispatchOutcome::Prompt(PromptDispatchOutcome::Input(outcome));

@@ -20,7 +20,7 @@ use super::objects::{
 };
 use super::prompts::{
     NumberKind, NumericRange, Prompt, PromptBuildError, PromptEngine,
-    PromptId, PromptOutcome, PromptResult, PromptStartError, PromptValue,
+    PromptId, PromptOutcome, PromptResult, PromptSnapshotKind, PromptStartError, PromptValue,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,11 +117,12 @@ struct PendingBindCapture {
     mode: BindMode,
 }
 
-/// Performs Hck-local actions and retains the small amount of state needed for
-/// a physical module-bind capture.
+/// Performs Hck-local actions and retains transient module-bind and setting-
+/// prompt state between input events.
 #[derive(Debug, Default)]
 pub struct ActionExecutor {
     pending_bind: Option<PendingBindCapture>,
+    pending_number_default: Option<(PromptId, SettingValue)>,
 }
 
 impl ActionExecutor {
@@ -131,6 +132,31 @@ impl ActionExecutor {
 
     pub fn pending_bind_module(&self) -> Option<ModuleId> {
         self.pending_bind.map(|pending| pending.module)
+    }
+
+    /// When a setting-number prompt is submitted with an empty buffer, restore
+    /// its typed setting default before the prompt engine validates the input.
+    pub(super) fn fill_empty_number_prompt_default(&self, prompts: &mut PromptEngine) {
+        let Some((prompt_id, default)) = self.pending_number_default else {
+            return;
+        };
+        let Some(snapshot) = prompts.snapshot() else {
+            return;
+        };
+        if snapshot.id != prompt_id
+            || !matches!(snapshot.kind, PromptSnapshotKind::Number { ref input, .. } if input.is_empty())
+        {
+            return;
+        }
+
+        let default_text = setting_value_text(default);
+        for character in default_text.chars() {
+            let _ = prompts.handle_text(character);
+        }
+    }
+
+    pub(super) fn clear_pending_number_default(&mut self) {
+        self.pending_number_default = None;
     }
 
     pub fn execute(
@@ -211,7 +237,9 @@ impl ActionExecutor {
             }
             BindingAction::EditSetting => {
                 let target = require_target(resolved.target.as_ref())?;
-                let id = begin_setting_prompt(objects, prompts, target)?;
+                self.pending_number_default = None;
+                let (id, number_default) = begin_setting_prompt(objects, prompts, target)?;
+                self.pending_number_default = number_default.map(|default| (id, default));
                 Ok(ActionOutcome::PromptStarted { id })
             }
             BindingAction::ResetSetting => {
@@ -320,10 +348,17 @@ impl ActionExecutor {
         objects: &mut ObjectModel,
     ) -> PromptDispatchOutcome {
         match outcome {
-            PromptOutcome::Committed(result) => match apply_prompt_result(objects, result) {
-                Ok(target) => PromptDispatchOutcome::Applied { target },
-                Err(error) => PromptDispatchOutcome::Failed(error),
-            },
+            PromptOutcome::Committed(result) => {
+                self.clear_pending_number_default();
+                match apply_prompt_result(objects, result) {
+                    Ok(target) => PromptDispatchOutcome::Applied { target },
+                    Err(error) => PromptDispatchOutcome::Failed(error),
+                }
+            }
+            cancelled @ PromptOutcome::Cancelled { .. } => {
+                self.clear_pending_number_default();
+                PromptDispatchOutcome::Input(cancelled)
+            }
             other => PromptDispatchOutcome::Input(other),
         }
     }
@@ -403,7 +438,7 @@ fn begin_setting_prompt(
     objects: &ObjectModel,
     prompts: &mut PromptEngine,
     target: &ObjectPath,
-) -> Result<PromptId, ActionError> {
+) -> Result<(PromptId, Option<SettingValue>), ActionError> {
     let (label, value, range, default) = match ObjectResolver.resolve(objects, target)? {
         ResolvedObject::Setting { module, instance, definition }
             if definition.value_kind.is_some() =>
@@ -417,17 +452,18 @@ fn begin_setting_prompt(
         }
         _ => return Err(ActionError::WrongTarget),
     };
-    let prompt = match value {
-        SettingValue::Bool(value) => Prompt::boolean(label, value),
+    let (prompt, number_default) = match value {
+        SettingValue::Bool(value) => (Prompt::boolean(label, value), None),
         number => {
             let kind = number_kind(number).ok_or(ActionError::UnsupportedSettingType)?;
             let max = range.map_or_else(|| "∞".to_owned(), |range| setting_value_text(range.max()));
             let min = range.map_or_else(|| "−∞".to_owned(), |range| setting_value_text(range.min()));
             let label = format!("[N][{max}>{}>{min}]", setting_value_text(default));
-            Prompt::number(label, kind, number, range)?
+            (Prompt::number(label, kind, number, range)?, Some(default))
         }
     };
-    Ok(prompts.begin(prompt, Some(target.clone()))?)
+    let id = prompts.begin(prompt, Some(target.clone()))?;
+    Ok((id, number_default))
 }
 
 fn number_kind(value: SettingValue) -> Option<NumberKind> {
@@ -769,10 +805,61 @@ mod tests {
         hck.handle_prompt_text('h');
         assert_eq!(
             hck.handle_prompt_key(KeyChord::plain(KeyCode::Enter)),
+            PromptDispatchOutcome::Input(PromptOutcome::Ignored),
+        );
+        assert!(hck.prompts().is_active());
+        assert_eq!(
+            hck.handle_prompt_key(KeyChord::alt(KeyCode::Space)),
             PromptDispatchOutcome::Applied { target },
         );
         let instance = hck.objects().module(ModuleId::FullBright).unwrap();
         assert_eq!(instance.setting_value(&[LIGHTMAP_GROUP, MULTIPLIER_SETTING]), Some(SettingValue::F32(0.5)));
+    }
+
+    #[test]
+    fn empty_number_prompt_uses_setting_default() {
+        let mut hck = crate::hck::Hck::new();
+        let target = multiplier_path();
+        hck.objects_mut()
+            .module_mut(ModuleId::FullBright)
+            .unwrap()
+            .set_setting(
+                &[LIGHTMAP_GROUP, MULTIPLIER_SETTING],
+                SettingValue::F32(0.75),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            execute(&mut hck, action(BindingAction::EditSetting, Some(target.clone()))),
+            ActionOutcome::PromptStarted { .. }
+        ));
+        hck.handle_prompt_key(KeyChord::plain(KeyCode::Home));
+        for _ in 0..4 {
+            hck.handle_prompt_key(KeyChord::plain(KeyCode::Delete));
+        }
+        assert!(matches!(
+            hck.prompts().snapshot().unwrap().kind,
+            PromptSnapshotKind::Number { ref input, .. } if input.is_empty()
+        ));
+
+        assert_eq!(
+            hck.handle_prompt_key(KeyChord::plain(KeyCode::Enter)),
+            PromptDispatchOutcome::Input(PromptOutcome::Ignored),
+        );
+        assert!(matches!(
+            hck.prompts().snapshot().unwrap().kind,
+            PromptSnapshotKind::Number { ref input, .. } if input.is_empty()
+        ));
+
+        assert_eq!(
+            hck.handle_prompt_key(KeyChord::alt(KeyCode::Space)),
+            PromptDispatchOutcome::Applied { target },
+        );
+        let instance = hck.objects().module(ModuleId::FullBright).unwrap();
+        assert_eq!(
+            instance.setting_value(&[LIGHTMAP_GROUP, MULTIPLIER_SETTING]),
+            Some(SettingValue::F32(1.0)),
+        );
     }
 
     #[test]

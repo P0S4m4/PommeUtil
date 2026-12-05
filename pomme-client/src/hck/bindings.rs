@@ -878,7 +878,7 @@ impl BindingEngine {
         Self::default()
     }
 
-    /// Start the one-second idle delay for root-mode hints when the overlay opens.
+    /// Reset the binding chain and start a fresh idle delay.
     pub fn begin_idle(&mut self, now: Instant) {
         self.reset_transient();
         self.last_activity = Some(now);
@@ -1098,8 +1098,13 @@ impl BindingEngine {
         }
     }
 
-    /// Return hints after the configured idle delay.
+    /// Return binding hints after the configured idle delay, but only while
+    /// at least one binding group is active in the current chain.
     pub fn hints(&self, now: Instant) -> Option<BindingHintSnapshot> {
+        if self.groups.is_empty() {
+            return None;
+        }
+
         if !self.hints_visible.get() {
             let last_activity = self.last_activity?;
             if now.saturating_duration_since(last_activity) < HINT_DELAY {
@@ -1107,108 +1112,89 @@ impl BindingEngine {
             }
         }
 
-        if let Some(group) = self.groups.last() {
-            self.hints_visible.set(true);
-            return Some(BindingHintSnapshot {
-                group: group.name.clone(),
-                sequence: self.sequence.clone(),
-                entries: group
-                    .entries
-                    .iter()
-                    .map(|entry| BindingHint {
-                        key: entry.key,
-                        description: entry.description,
-                        is_group: matches!(entry.target, BindingTarget::Group(_)),
-                        layer: entry.layer,
-                    })
-                    .collect(),
-                universal_argument: self
-                    .universal_argument
-                    .as_ref()
-                    .filter(|argument| argument.is_complete())
-                    .map(|argument| format!("C-u {}", argument.expression())),
-            });
-        }
-
-        if self
-            .universal_argument
-            .as_ref()
-            .is_some_and(|argument| !argument.is_complete())
-        {
-            return None;
-        }
-        let argument = self
-            .universal_argument
-            .as_ref()
-            .map(|argument| format!("C-u {}", argument.expression()));
-
+        let group = self.groups.last()?;
         self.hints_visible.set(true);
+
+        // Root-mode controls remain useful while a binding chain is active,
+        // so expose them alongside the currently selected group's entries.
+        let mut entries = vec![
+            BindingHint {
+                key: KeyChord::plain(KeyCode::KeyI),
+                description: "Move up",
+                is_group: false,
+                layer: BindingLayerKind::StaticGroup,
+            },
+            BindingHint {
+                key: KeyChord::plain(KeyCode::KeyJ),
+                description: "Move left",
+                is_group: false,
+                layer: BindingLayerKind::StaticGroup,
+            },
+            BindingHint {
+                key: KeyChord::plain(KeyCode::KeyK),
+                description: "Move down",
+                is_group: false,
+                layer: BindingLayerKind::StaticGroup,
+            },
+            BindingHint {
+                key: KeyChord::plain(KeyCode::KeyL),
+                description: "Move right",
+                is_group: false,
+                layer: BindingLayerKind::StaticGroup,
+            },
+            BindingHint {
+                key: KeyChord::shift(KeyCode::KeyI),
+                description: "Collapse up",
+                is_group: false,
+                layer: BindingLayerKind::StaticGroup,
+            },
+            BindingHint {
+                key: KeyChord::shift(KeyCode::KeyJ),
+                description: "Collapse left",
+                is_group: false,
+                layer: BindingLayerKind::StaticGroup,
+            },
+            BindingHint {
+                key: KeyChord::shift(KeyCode::KeyK),
+                description: "Collapse down",
+                is_group: false,
+                layer: BindingLayerKind::StaticGroup,
+            },
+            BindingHint {
+                key: KeyChord::shift(KeyCode::KeyL),
+                description: "Collapse right",
+                is_group: false,
+                layer: BindingLayerKind::StaticGroup,
+            },
+            BindingHint {
+                key: KeyChord::plain(KeyCode::Space),
+                description: "Context bindings",
+                is_group: true,
+                layer: BindingLayerKind::StaticGroup,
+            },
+            BindingHint {
+                key: KeyChord::alt(KeyCode::Space),
+                description: "Global bindings",
+                is_group: true,
+                layer: BindingLayerKind::StaticGroup,
+            },
+        ];
+        entries.extend(group.entries.iter().map(|entry| BindingHint {
+            key: entry.key,
+            description: entry.description,
+            is_group: matches!(entry.target, BindingTarget::Group(_)),
+            layer: entry.layer,
+        }));
+
         Some(BindingHintSnapshot {
-            group: "Root".to_owned(),
-            sequence: Vec::new(),
-            entries: vec![
-                BindingHint {
-                    key: KeyChord::plain(KeyCode::KeyI),
-                    description: "Move up",
-                    is_group: false,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-                BindingHint {
-                    key: KeyChord::plain(KeyCode::KeyJ),
-                    description: "Move left",
-                    is_group: false,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-                BindingHint {
-                    key: KeyChord::plain(KeyCode::KeyK),
-                    description: "Move down",
-                    is_group: false,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-                BindingHint {
-                    key: KeyChord::plain(KeyCode::KeyL),
-                    description: "Move right",
-                    is_group: false,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-                BindingHint {
-                    key: KeyChord::shift(KeyCode::KeyI),
-                    description: "Collapse up",
-                    is_group: false,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-                BindingHint {
-                    key: KeyChord::shift(KeyCode::KeyJ),
-                    description: "Collapse left",
-                    is_group: false,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-                BindingHint {
-                    key: KeyChord::shift(KeyCode::KeyK),
-                    description: "Collapse down",
-                    is_group: false,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-                BindingHint {
-                    key: KeyChord::shift(KeyCode::KeyL),
-                    description: "Collapse right",
-                    is_group: false,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-                BindingHint {
-                    key: KeyChord::plain(KeyCode::Space),
-                    description: "Context bindings",
-                    is_group: true,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-                BindingHint {
-                    key: KeyChord::alt(KeyCode::Space),
-                    description: "Global bindings",
-                    is_group: true,
-                    layer: BindingLayerKind::StaticGroup,
-                },
-            ],
-            universal_argument: argument,
+            group: group.name.clone(),
+            sequence: self.sequence.clone(),
+            entries,
+            universal_argument: self
+                .universal_argument
+                .as_ref()
+                .filter(|argument| argument.is_complete())
+                .map(|argument| format!("C-u {}", argument.expression())),
         })
     }
 
@@ -1351,7 +1337,7 @@ mod tests {
         engine.reset_transient();
         let reset_at = engine.last_activity.unwrap();
         assert!(engine.hints(reset_at + HINT_DELAY - Duration::from_millis(1)).is_none());
-        assert_eq!(engine.hints(reset_at + HINT_DELAY).unwrap().entries.len(), 10);
+        assert!(engine.hints(reset_at + HINT_DELAY).is_none());
     }
 
     #[test]
@@ -1367,24 +1353,46 @@ mod tests {
 
         let digit_at = start + Duration::from_secs(2) + Duration::from_millis(1);
         send(&mut engine, &model, &selected, KeyChord::plain(KeyCode::KeyA), digit_at);
-        assert!(engine.hints(digit_at + HINT_DELAY - Duration::from_millis(1)).is_none());
-        assert!(engine.hints(digit_at + HINT_DELAY).is_some());
+        assert!(engine.hints(digit_at + HINT_DELAY).is_none());
+
+        let group_at = digit_at + HINT_DELAY + Duration::from_millis(1);
+        send(&mut engine, &model, &selected, KeyChord::alt(KeyCode::Space), group_at);
+        assert!(engine.hints(group_at + HINT_DELAY - Duration::from_millis(1)).is_none());
+        assert!(engine.hints(group_at + HINT_DELAY).is_some());
     }
 
     #[test]
-    fn idle_root_hints_include_navigation_and_both_binding_roots() {
+    fn hints_stay_hidden_until_a_root_binding_group_is_entered() {
+        let model = ObjectModel::new();
+        let selected = fullbright_path();
         let mut engine = BindingEngine::new();
         let now = Instant::now();
         engine.begin_idle(now);
 
-        assert!(engine.hints(now + HINT_DELAY - Duration::from_millis(1)).is_none());
-        let hints = engine.hints(now + HINT_DELAY).unwrap();
-        let keys = hints.entries.iter().map(|entry| entry.key).collect::<Vec<_>>();
-        assert_eq!(keys.len(), 10);
-        assert_eq!(keys[0], KeyChord::plain(KeyCode::KeyI));
-        assert_eq!(keys[4], KeyChord::shift(KeyCode::KeyI));
-        assert_eq!(keys[8], KeyChord::plain(KeyCode::Space));
-        assert_eq!(keys[9], KeyChord::alt(KeyCode::Space));
+        assert!(engine.hints(now + Duration::from_secs(10)).is_none());
+
+        send(
+            &mut engine,
+            &model,
+            &selected,
+            KeyChord::alt(KeyCode::Space),
+            now + Duration::from_secs(10),
+        );
+        assert!(engine.hints(now + Duration::from_secs(10) + HINT_DELAY - Duration::from_millis(1)).is_none());
+
+        let hints = engine
+            .hints(now + Duration::from_secs(10) + HINT_DELAY)
+            .unwrap();
+        assert_eq!(hints.group, GLOBAL_BINDINGS.name);
+        assert!(hints.entries.iter().any(|entry| entry.key == KeyChord::plain(KeyCode::KeyI)));
+        assert!(hints.entries.iter().any(|entry| entry.key == KeyChord::shift(KeyCode::KeyL)));
+        assert!(hints.entries.iter().any(|entry| entry.key == KeyChord::plain(KeyCode::Space)));
+        assert!(hints.entries.iter().any(|entry| entry.key == KeyChord::alt(KeyCode::Space)));
+        assert!(hints.entries.iter().any(|entry| entry.key == KeyChord::plain(KeyCode::KeyZ)));
+
+        engine.cancel();
+        let reset_at = engine.last_activity.unwrap();
+        assert!(engine.hints(reset_at + HINT_DELAY).is_none());
     }
 
     #[test]
@@ -1604,7 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn hints_show_root_groups_after_a_completed_universal_argument() {
+    fn hints_show_active_group_after_a_completed_universal_argument() {
         let model = ObjectModel::new();
         let selected = fullbright_path();
         let mut engine = BindingEngine::new();
@@ -1619,17 +1627,23 @@ mod tests {
             now + Duration::from_millis(1),
         );
 
-        assert!(engine.hints(now + Duration::from_millis(799)).is_none());
-        let hints = engine
-            .hints(now + HINT_DELAY + Duration::from_millis(1))
-            .unwrap();
-        assert_eq!(hints.group, "Root");
+        assert!(engine.hints(now + HINT_DELAY + Duration::from_millis(1)).is_none());
+        let group_at = now + HINT_DELAY + Duration::from_millis(2);
+        send(
+            &mut engine,
+            &model,
+            &selected,
+            KeyChord::alt(KeyCode::Space),
+            group_at,
+        );
+        let hints = engine.hints(group_at + HINT_DELAY).unwrap();
+        assert_eq!(hints.group, GLOBAL_BINDINGS.name);
         assert_eq!(hints.universal_argument.as_deref(), Some("C-u 6"));
-        assert_eq!(hints.entries.len(), 10);
-        assert_eq!(hints.entries[0].key, KeyChord::plain(KeyCode::KeyI));
-        assert_eq!(hints.entries[4].key, KeyChord::shift(KeyCode::KeyI));
-        assert_eq!(hints.entries[8].key, KeyChord::plain(KeyCode::Space));
-        assert_eq!(hints.entries[9].key, KeyChord::alt(KeyCode::Space));
+        assert!(!hints.entries.is_empty());
+
+        engine.cancel();
+        let reset_at = engine.last_activity.unwrap();
+        assert!(engine.hints(reset_at + HINT_DELAY).is_none());
     }
 
     #[test]
