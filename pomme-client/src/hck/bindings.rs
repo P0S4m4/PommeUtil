@@ -769,35 +769,38 @@ impl UniversalArgument {
 }
 
 /// Direct keys that remain available independently of the selected object.
+/// Cursor movement and tree visibility are separate operations: `I/K` move
+/// through visible rows, `J/L` close or open the selected node, and the Shift
+/// layer navigates the hierarchy or applies recursive visibility changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectAction {
     MoveUp,
-    MoveLeft,
     MoveDown,
-    MoveRight,
-    CollapseUp,
-    CollapseLeft,
-    CollapseDown,
-    CollapseRight,
+    CollapseSelected,
+    ExpandSelected,
+    MoveParent,
+    CollapseSubtree,
+    MoveChild,
+    ExpandSubtree,
 }
 
 pub fn direct_action(chord: KeyChord) -> Option<DirectAction> {
     if chord.modifiers == KeyModifiers::NONE {
         return match chord.key {
             KeyCode::KeyI => Some(DirectAction::MoveUp),
-            KeyCode::KeyJ => Some(DirectAction::MoveLeft),
+            KeyCode::KeyJ => Some(DirectAction::CollapseSelected),
             KeyCode::KeyK => Some(DirectAction::MoveDown),
-            KeyCode::KeyL => Some(DirectAction::MoveRight),
+            KeyCode::KeyL => Some(DirectAction::ExpandSelected),
             _ => None,
         };
     }
 
     if chord.modifiers == KeyModifiers::SHIFT {
         return match chord.key {
-            KeyCode::KeyI => Some(DirectAction::CollapseUp),
-            KeyCode::KeyJ => Some(DirectAction::CollapseLeft),
-            KeyCode::KeyK => Some(DirectAction::CollapseDown),
-            KeyCode::KeyL => Some(DirectAction::CollapseRight),
+            KeyCode::KeyI => Some(DirectAction::MoveParent),
+            KeyCode::KeyJ => Some(DirectAction::CollapseSubtree),
+            KeyCode::KeyK => Some(DirectAction::MoveChild),
+            KeyCode::KeyL => Some(DirectAction::ExpandSubtree),
             _ => None,
         };
     }
@@ -1198,7 +1201,7 @@ fn root_binding_hints() -> Vec<BindingHint> {
         },
         BindingHint {
             key: KeyChord::plain(KeyCode::KeyJ),
-            description: "Move left",
+            description: "Collapse selected",
             is_group: false,
             layer: BindingLayerKind::StaticGroup,
         },
@@ -1210,31 +1213,31 @@ fn root_binding_hints() -> Vec<BindingHint> {
         },
         BindingHint {
             key: KeyChord::plain(KeyCode::KeyL),
-            description: "Move right",
+            description: "Expand selected",
             is_group: false,
             layer: BindingLayerKind::StaticGroup,
         },
         BindingHint {
             key: KeyChord::shift(KeyCode::KeyI),
-            description: "Collapse up",
+            description: "Move to parent",
             is_group: false,
             layer: BindingLayerKind::StaticGroup,
         },
         BindingHint {
             key: KeyChord::shift(KeyCode::KeyJ),
-            description: "Collapse left",
+            description: "Collapse subtree",
             is_group: false,
             layer: BindingLayerKind::StaticGroup,
         },
         BindingHint {
             key: KeyChord::shift(KeyCode::KeyK),
-            description: "Collapse down",
+            description: "Move to child",
             is_group: false,
             layer: BindingLayerKind::StaticGroup,
         },
         BindingHint {
             key: KeyChord::shift(KeyCode::KeyL),
-            description: "Collapse right",
+            description: "Expand subtree",
             is_group: false,
             layer: BindingLayerKind::StaticGroup,
         },
@@ -1329,11 +1332,16 @@ mod tests {
     }
 
     #[test]
-    fn shift_ijkl_are_collapse_navigation_actions() {
-        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyI)), Some(DirectAction::CollapseUp));
-        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyJ)), Some(DirectAction::CollapseLeft));
-        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyK)), Some(DirectAction::CollapseDown));
-        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyL)), Some(DirectAction::CollapseRight));
+    fn ijkl_separate_cursor_motion_from_tree_visibility() {
+        assert_eq!(direct_action(KeyChord::plain(KeyCode::KeyI)), Some(DirectAction::MoveUp));
+        assert_eq!(direct_action(KeyChord::plain(KeyCode::KeyJ)), Some(DirectAction::CollapseSelected));
+        assert_eq!(direct_action(KeyChord::plain(KeyCode::KeyK)), Some(DirectAction::MoveDown));
+        assert_eq!(direct_action(KeyChord::plain(KeyCode::KeyL)), Some(DirectAction::ExpandSelected));
+
+        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyI)), Some(DirectAction::MoveParent));
+        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyJ)), Some(DirectAction::CollapseSubtree));
+        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyK)), Some(DirectAction::MoveChild));
+        assert_eq!(direct_action(KeyChord::shift(KeyCode::KeyL)), Some(DirectAction::ExpandSubtree));
     }
 
     #[test]
@@ -1918,14 +1926,14 @@ mod tests {
     }
 
     #[test]
-    fn direct_movement_is_independent_of_selected_object() {
+    fn direct_tree_keys_are_independent_of_selected_object() {
         assert_eq!(
             direct_action(KeyChord::plain(KeyCode::KeyI)),
             Some(DirectAction::MoveUp),
         );
         assert_eq!(
             direct_action(KeyChord::plain(KeyCode::KeyL)),
-            Some(DirectAction::MoveRight),
+            Some(DirectAction::ExpandSelected),
         );
     }
 }

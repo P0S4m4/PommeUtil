@@ -644,7 +644,12 @@ fn add_collection_request(target: &ObjectPath) -> Result<ExternalActionRequest, 
     }
 }
 
-/// Applies a global IJKL navigation action using its optional universal count.
+/// Applies a global IJKL navigation/tree action using its optional universal count.
+///
+/// `I/K` move through visible rows. `J/L` only change the selected node's
+/// expanded state. Shifted horizontal actions work recursively, while
+/// Shift+I/K move through the parent/child relationship without implicitly
+/// closing the node that was left.
 pub fn apply_direct_navigation(
     action: DirectAction,
     universal_count: Option<u32>,
@@ -656,83 +661,118 @@ pub fn apply_direct_navigation(
         return Ok(false);
     }
 
-    let collapse = matches!(
-        action,
-        DirectAction::CollapseUp
-            | DirectAction::CollapseLeft
-            | DirectAction::CollapseDown
-            | DirectAction::CollapseRight
-    );
-
-    let changed = match action {
-        DirectAction::MoveUp | DirectAction::CollapseUp
-        | DirectAction::MoveDown | DirectAction::CollapseDown => {
+    match action {
+        DirectAction::MoveUp => {
             let steps = isize::try_from(count).unwrap_or(isize::MAX);
-            let moving_up = matches!(action, DirectAction::MoveUp | DirectAction::CollapseUp);
-            let delta = if moving_up { -steps } else { steps };
-            navigation.move_vertical(objects, delta)?
+            navigation.move_vertical(objects, -steps)
         }
-        DirectAction::MoveLeft | DirectAction::CollapseLeft => {
-            let mut changed = false;
-            for _ in 0..count {
-                if !navigation.move_parent(objects)? {
-                    break;
-                }
-                changed = true;
-            }
-            changed
+        DirectAction::MoveDown => {
+            let steps = isize::try_from(count).unwrap_or(isize::MAX);
+            navigation.move_vertical(objects, steps)
         }
-        DirectAction::MoveRight | DirectAction::CollapseRight => {
-            let mut changed = false;
-            for _ in 0..count {
-                if !navigation.enter_selected(objects)? {
-                    break;
-                }
-                changed = true;
-            }
-            changed
-        }
-    };
-
-    if collapse {
-        Ok(collapse_current_menu(objects, navigation)? || changed)
-    } else {
-        Ok(changed)
+        DirectAction::MoveParent => move_parent_repeated(objects, navigation, count),
+        DirectAction::MoveChild => move_child_repeated(objects, navigation, count),
+        DirectAction::CollapseSelected => set_selected_expanded(objects, navigation, false),
+        DirectAction::ExpandSelected => set_selected_expanded(objects, navigation, true),
+        DirectAction::CollapseSubtree => set_subtree_expanded(objects, navigation, false),
+        DirectAction::ExpandSubtree => set_subtree_expanded(objects, navigation, true),
     }
 }
 
-/// Collapse the selected branch or, when the selection is a leaf, the
-/// nearest visible expanded ancestor. Selection moves to the collapsed node
-/// so it remains visible in the projected tree.
-fn collapse_current_menu(
+fn move_parent_repeated(
     objects: &ObjectModel,
     navigation: &mut NavigationState,
+    count: u32,
 ) -> Result<bool, NavigationError> {
-    let rows = navigation.visible_rows(objects)?;
-    let mut path = navigation.selected_path().clone();
-
-    loop {
-        if &path != navigation.viewport_root()
-            && let Some(index) = rows.iter().position(|row| row.path == path)
-        {
-            let depth = rows[index].depth;
-            let is_expanded = rows
-                .get(index + 1)
-                .is_some_and(|next| next.depth > depth);
-            if is_expanded {
-                navigation.select(objects, path)?;
-                return navigation.toggle_expanded(objects);
-            }
+    let mut changed = false;
+    for _ in 0..count {
+        if !navigation.move_parent(objects)? {
+            break;
         }
-
-        let Some(parent) = path.parent() else {
-            return Ok(false);
-        };
-        if !parent.is_at_or_below(navigation.viewport_root()) {
-            return Ok(false);
-        }
-        path = parent;
+        changed = true;
     }
+    Ok(changed)
+}
+
+fn move_child_repeated(
+    objects: &ObjectModel,
+    navigation: &mut NavigationState,
+    count: u32,
+) -> Result<bool, NavigationError> {
+    let mut changed = false;
+    for _ in 0..count {
+        if !navigation.enter_selected(objects)? {
+            break;
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn selected_is_expanded(
+    objects: &ObjectModel,
+    navigation: &NavigationState,
+) -> Result<bool, NavigationError> {
+    let selected = navigation.selected_path();
+    let rows = navigation.visible_rows(objects)?;
+    let Some(index) = rows.iter().position(|row| &row.path == selected) else {
+        return Ok(false);
+    };
+    Ok(rows
+        .get(index + 1)
+        .is_some_and(|next| next.depth > rows[index].depth))
+}
+
+fn set_selected_expanded(
+    objects: &ObjectModel,
+    navigation: &mut NavigationState,
+    expanded: bool,
+) -> Result<bool, NavigationError> {
+    if ObjectResolver.children(objects, navigation.selected_path())?.is_empty() {
+        return Ok(false);
+    }
+
+    if selected_is_expanded(objects, navigation)? == expanded {
+        return Ok(false);
+    }
+
+    navigation.toggle_expanded(objects)
+}
+
+/// Expand or collapse the selected node and all descendants, without changing
+/// the final selection. Processing deepest-first when collapsing ensures that
+/// hidden descendants do not retain stale expanded state.
+fn set_subtree_expanded(
+    objects: &ObjectModel,
+    navigation: &mut NavigationState,
+    expanded: bool,
+) -> Result<bool, NavigationError> {
+    let root = navigation.selected_path().clone();
+    let mut paths = vec![root.clone()];
+    let mut cursor = 0;
+    while cursor < paths.len() {
+        let children = ObjectResolver.children(objects, &paths[cursor])?;
+        paths.extend(children);
+        cursor += 1;
+    }
+
+    if !expanded {
+        paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
+    }
+
+    let mut changed = false;
+    for path in paths {
+        if ObjectResolver.children(objects, &path)?.is_empty() {
+            continue;
+        }
+        navigation.select(objects, path)?;
+        if selected_is_expanded(objects, navigation)? != expanded {
+            changed |= navigation.toggle_expanded(objects)?;
+        }
+    }
+
+    navigation.select(objects, root)?;
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -973,24 +1013,89 @@ mod tests {
     }
 
     #[test]
-    fn shift_navigation_collapses_the_current_expanded_branch() {
+    fn move_parent_does_not_close_and_j_collapses_without_moving() {
         let model = ObjectModel::new();
-        let modules = ObjectPath::root().child(PathSegment::Root(RootObject::Modules));
+        let module = module_path();
+        let category = module.parent().unwrap();
         let mut navigation = NavigationState::new();
+        navigation.select(&model, module.clone()).unwrap();
 
-        navigation.select(&model, modules.clone()).unwrap();
-        navigation.toggle_expanded(&model).unwrap();
-        apply_direct_navigation(
-            DirectAction::CollapseDown,
+        assert!(navigation.visible_rows(&model).unwrap().iter().any(|row| row.path == module));
+        assert!(apply_direct_navigation(
+            DirectAction::MoveParent,
             None,
             &model,
             &mut navigation,
-        )
-        .unwrap();
+        ).unwrap());
+        assert_eq!(navigation.selected_path(), &category);
+        assert!(navigation.visible_rows(&model).unwrap().iter().any(|row| row.path == module));
 
-        let rows = navigation.visible_rows(&model).unwrap();
-        assert!(!rows.iter().any(|row| {
-            row.path != modules && row.path.is_at_or_below(&modules)
+        assert!(apply_direct_navigation(
+            DirectAction::CollapseSelected,
+            None,
+            &model,
+            &mut navigation,
+        ).unwrap());
+        assert_eq!(navigation.selected_path(), &category);
+        assert!(!navigation.visible_rows(&model).unwrap().iter().any(|row| row.path == module));
+    }
+
+    #[test]
+    fn l_and_j_expand_or_collapse_only_the_selected_node() {
+        let model = ObjectModel::new();
+        let module = module_path();
+        let mut navigation = NavigationState::new();
+        navigation.select(&model, module.clone()).unwrap();
+
+        assert!(apply_direct_navigation(
+            DirectAction::ExpandSelected,
+            None,
+            &model,
+            &mut navigation,
+        ).unwrap());
+        assert_eq!(navigation.selected_path(), &module);
+        assert!(navigation.visible_rows(&model).unwrap().iter().any(|row| {
+            row.path != module && row.path.is_at_or_below(&module)
+        }));
+
+        assert!(apply_direct_navigation(
+            DirectAction::CollapseSelected,
+            None,
+            &model,
+            &mut navigation,
+        ).unwrap());
+        assert_eq!(navigation.selected_path(), &module);
+        assert!(!navigation.visible_rows(&model).unwrap().iter().any(|row| {
+            row.path != module && row.path.is_at_or_below(&module)
+        }));
+    }
+
+    #[test]
+    fn shifted_j_and_l_collapse_and_expand_the_entire_selected_subtree() {
+        let model = ObjectModel::new();
+        let module = module_path();
+        let setting = multiplier_path();
+        let mut navigation = NavigationState::new();
+        navigation.select(&model, module.clone()).unwrap();
+
+        assert!(apply_direct_navigation(
+            DirectAction::ExpandSubtree,
+            None,
+            &model,
+            &mut navigation,
+        ).unwrap());
+        assert_eq!(navigation.selected_path(), &module);
+        assert!(navigation.visible_rows(&model).unwrap().iter().any(|row| row.path == setting));
+
+        assert!(apply_direct_navigation(
+            DirectAction::CollapseSubtree,
+            None,
+            &model,
+            &mut navigation,
+        ).unwrap());
+        assert_eq!(navigation.selected_path(), &module);
+        assert!(!navigation.visible_rows(&model).unwrap().iter().any(|row| {
+            row.path != module && row.path.is_at_or_below(&module)
         }));
     }
 
